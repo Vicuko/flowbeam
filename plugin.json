@@ -1,0 +1,11 @@
+{
+  "name": "flowbeam",
+  "displayName": "FlowBeam",
+  "version": "0.1.0",
+  "description": "Zero-trust remote MCP bridge & live credit telemetry for Google Flow — zero cookies leave your browser.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "Vicuko"
+  },
+  "repository": "https://github.com/Vicuko/flowbeam"
+}

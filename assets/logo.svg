@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="FlowBeam Logo">
+  <defs>
+    <linearGradient id="fb-bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0B1020" />
+      <stop offset="100%" stop-color="#151E38" />
+    </linearGradient>
+    <linearGradient id="fb-prism" x1="20%" y1="10%" x2="80%" y2="90%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.95" />
+      <stop offset="100%" stop-color="#6366F1" stop-opacity="0.85" />
+    </linearGradient>
+    <linearGradient id="fb-beam-top" x1="0%" y1="50%" x2="100%" y2="20%">
+      <stop offset="0%" stop-color="#22D3EE" />
+      <stop offset="100%" stop-color="#38BDF8" />
+    </linearGradient>
+    <linearGradient id="fb-beam-mid" x1="0%" y1="50%" x2="100%" y2="50%">
+      <stop offset="0%" stop-color="#818CF8" />
+      <stop offset="100%" stop-color="#A855F7" />
+    </linearGradient>
+    <linearGradient id="fb-beam-bot" x1="0%" y1="50%" x2="100%" y2="80%">
+      <stop offset="0%" stop-color="#F59E0B" />
+      <stop offset="100%" stop-color="#F97316" />
+    </linearGradient>
+  </defs>
+
+  <rect x="6" y="6" width="116" height="116" rx="28" fill="url(#fb-bg)" stroke="#2A3964" stroke-width="3" />
+
+  <!-- Incoming zero-trust intent beam -->
+  <path d="M16 66 L50 62" stroke="#E2E8F0" stroke-width="5" stroke-linecap="round" />
+
+  <!-- Outgoing refracted media & telemetry beams -->
+  <path d="M75 52 L112 34" stroke="url(#fb-beam-top)" stroke-width="5" stroke-linecap="round" />
+  <path d="M79 63 L114 63" stroke="url(#fb-beam-mid)" stroke-width="5" stroke-linecap="round" />
+  <path d="M75 74 L112 92" stroke="url(#fb-beam-bot)" stroke-width="5" stroke-linecap="round" />
+
+  <!-- Central FlowBeam prism -->
+  <polygon points="62,26 92,94 32,94" fill="url(#fb-prism)" fill-opacity="0.22" stroke="url(#fb-prism)" stroke-width="4.5" stroke-linejoin="round" />
+  <polygon points="62,38 81,86 43,86" fill="#38BDF8" fill-opacity="0.14" />
+
+  <!-- Telemetry pulse node -->
+  <circle cx="62" cy="64" r="5" fill="#F8FAFC" />
+</svg>

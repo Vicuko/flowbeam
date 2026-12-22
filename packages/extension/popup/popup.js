@@ -1,0 +1,430 @@
+/**
+ * FlowBeam MV3 Popup Controller.
+ *
+ * Implements:
+ *  - Accessible `:user-invalid` <-> `aria-invalid` & dynamic `aria-describedby` synchronization
+ *    with a single polite live-region announcer + `WeakMap` fallback.
+ *  - Live Flow account/credit/burst/strike telemetry display.
+ *  - Checkpoint vs Full-Auto autonomy mode control & Checkpoint approval actions.
+ *  - 1-click 4-hour scoped session token (`fbm_sess_...`) minting + clipboard copy.
+ */
+
+// ============================================================================
+// Accessible Form Validation (:user-invalid <-> aria-invalid + aria-describedby)
+// ============================================================================
+
+const linkError = (el, shown) => {
+  const errorId = el.dataset?.error;
+  if (!errorId) return;
+  const ids = (el.getAttribute('aria-describedby') || '')
+    .split(/\s+/)
+    .filter((id) => id && id !== errorId);
+  if (shown) ids.push(errorId);
+  if (ids.length) el.setAttribute('aria-describedby', ids.join(' '));
+  else el.removeAttribute('aria-describedby');
+};
+
+const announcer = document.createElement('div');
+announcer.setAttribute('aria-live', 'polite');
+announcer.classList.add('visually-hidden');
+document.body.append(announcer);
+let announceTimer;
+let announcedField;
+
+const spokenText = (node) => {
+  const copy = node.cloneNode(true);
+  copy.querySelectorAll('[aria-hidden="true"]').forEach((n) => n.remove());
+  copy
+    .querySelectorAll('[role="img"][aria-label]')
+    .forEach((n) => n.replaceWith(`${n.getAttribute('aria-label')}: `));
+  return copy.textContent.replace(/\s+/g, ' ').trim();
+};
+
+const announceError = (el) => {
+  const error = document.getElementById(el.dataset.error);
+  if (!error) return;
+  const label = el.labels?.[0] ? `${spokenText(el.labels[0])}: ` : '';
+  clearTimeout(announceTimer);
+  announcer.textContent = '';
+  announcedField = el;
+  announceTimer = setTimeout(() => {
+    announcer.textContent = label + spokenText(error);
+  }, 500);
+};
+
+const flagged = new WeakSet();
+const announced = new WeakSet();
+const supportsUserInvalid = CSS.supports('selector(:user-invalid)');
+const fallbackDirty = new WeakMap();
+
+const isElementUserInvalid = (el) => {
+  if (supportsUserInvalid) {
+    return el.matches(':user-invalid');
+  }
+  const st = fallbackDirty.get(el);
+  return Boolean(st && st.hasInteracted && st.hasBlurred && !el.validity.valid);
+};
+
+const syncAria = (el, announce = false) => {
+  if (!el || !el.matches?.('input, select, textarea')) return;
+  const invalid = isElementUserInvalid(el);
+  if (!supportsUserInvalid) {
+    el.classList.toggle('user-invalid-fallback', invalid);
+    const st = fallbackDirty.get(el);
+    el.classList.toggle(
+      'user-valid-fallback',
+      Boolean(st && st.hasInteracted && st.hasBlurred && el.validity.valid)
+    );
+  }
+
+  if (invalid) {
+    if (announce && !announced.has(el)) {
+      announceError(el);
+      announced.add(el);
+    }
+    el.setAttribute('aria-invalid', 'true');
+    linkError(el, true);
+    flagged.add(el);
+  } else if (flagged.has(el) || el.getAttribute('aria-invalid') !== 'true') {
+    el.setAttribute('aria-invalid', 'false');
+    linkError(el, false);
+    flagged.delete(el);
+    announced.delete(el);
+    if (announcedField === el) {
+      clearTimeout(announceTimer);
+      announcer.textContent = '';
+    }
+  }
+};
+
+document.querySelectorAll('input, select, textarea').forEach((el) => syncAria(el));
+
+document.addEventListener(
+  'blur',
+  (e) => {
+    if (!supportsUserInvalid && e.target?.matches?.('input, select, textarea')) {
+      const st = fallbackDirty.get(e.target) || { hasInteracted: false, hasBlurred: false };
+      st.hasBlurred = true;
+      fallbackDirty.set(e.target, st);
+    }
+    syncAria(e.target, true);
+  },
+  true
+);
+
+document.addEventListener('input', (e) => {
+  if (!supportsUserInvalid && e.target?.matches?.('input, select, textarea')) {
+    const st = fallbackDirty.get(e.target) || { hasInteracted: false, hasBlurred: false };
+    st.hasInteracted = true;
+    fallbackDirty.set(e.target, st);
+  }
+  if (e.target?.hasAttribute?.('aria-invalid')) syncAria(e.target);
+});
+
+document.addEventListener('change', (e) => syncAria(e.target, true), true);
+
+document.addEventListener(
+  'invalid',
+  (e) => {
+    if (!supportsUserInvalid && e.target?.matches?.('input, select, textarea')) {
+      fallbackDirty.set(e.target, { hasInteracted: true, hasBlurred: true });
+    }
+    announced.add(e.target);
+    syncAria(e.target);
+  },
+  true
+);
+
+document.addEventListener(
+  'reset',
+  (e) => {
+    setTimeout(() => {
+      for (const el of e.target.elements || []) {
+        fallbackDirty.delete(el);
+        syncAria(el);
+      }
+    });
+  },
+  true
+);
+
+// ============================================================================
+// FlowBeam Popup State & Controls
+// ============================================================================
+
+const els = {
+  tabStatusPill: document.getElementById('tab-status-pill'),
+  wsBadge: document.getElementById('ws-badge'),
+  metricAccount: document.getElementById('metric-account'),
+  metricCredits: document.getElementById('metric-credits'),
+  metricDaily: document.getElementById('metric-daily'),
+  metricHealth: document.getElementById('metric-health'),
+  circuitBanner: document.getElementById('circuit-banner'),
+  circuitReason: document.getElementById('circuit-reason'),
+  resetCircuitBtn: document.getElementById('reset-circuit-btn'),
+  checkpointCard: document.getElementById('checkpoint-card'),
+  checkpointCount: document.getElementById('checkpoint-count'),
+  checkpointList: document.getElementById('checkpoint-list'),
+  modeCheckpointBtn: document.getElementById('mode-checkpoint-btn'),
+  modeAutoBtn: document.getElementById('mode-auto-btn'),
+  sessionTtlBadge: document.getElementById('session-ttl-badge'),
+  mintTokenForm: document.getElementById('mint-token-form'),
+  sessionCapInput: document.getElementById('session-cap-input'),
+  mintTokenBtn: document.getElementById('mint-token-btn'),
+  copyTokenBtn: document.getElementById('copy-token-btn'),
+  mintFeedback: document.getElementById('mint-feedback'),
+  relayConfigForm: document.getElementById('relay-config-form'),
+  relayUrlInput: document.getElementById('relay-url-input'),
+  adminSecretInput: document.getElementById('admin-secret-input'),
+  dailyLimitInput: document.getElementById('daily-limit-input'),
+  configStatusMsg: document.getElementById('config-status-msg'),
+};
+
+let lastMintedRawToken = '';
+
+const TAB_STATE_LABELS = Object.freeze({
+  connected: 'Flow Connected',
+  offline: 'No Flow Tab',
+  login_required: 'Sign-In Needed',
+  captcha_paused: 'Challenge Paused',
+  circuit_open: 'Circuit Open',
+});
+
+function renderAutonomyMode(mode) {
+  const isAuto = mode === 'auto';
+  els.modeCheckpointBtn.setAttribute('aria-checked', isAuto ? 'false' : 'true');
+  els.modeAutoBtn.setAttribute('aria-checked', isAuto ? 'true' : 'false');
+}
+
+function renderCheckpoints(queue = []) {
+  if (!Array.isArray(queue) || queue.length === 0) {
+    els.checkpointCard.hidden = true;
+    els.checkpointList.replaceChildren();
+    return;
+  }
+
+  els.checkpointCard.hidden = false;
+  els.checkpointCount.textContent = `${queue.length} pending`;
+  const nodes = queue.map((item) => {
+    const wrapper = document.createElement('div');
+    wrapper.className = 'checkpoint-item';
+
+    const meta = document.createElement('div');
+    meta.className = 'checkpoint-meta';
+    meta.textContent = `${item.intent.action} · ${item.intent.model || item.intent.mediaType} · ${item.quotedCredits} cr`;
+
+    const prompt = document.createElement('div');
+    prompt.className = 'checkpoint-prompt';
+    prompt.textContent = item.intent.promptPreview || 'Pending remote request';
+
+    const actions = document.createElement('div');
+    actions.className = 'row-actions';
+
+    const approveBtn = document.createElement('button');
+    approveBtn.type = 'button';
+    approveBtn.className = 'btn btn-primary btn-compact';
+    approveBtn.textContent = `Approve (${item.quotedCredits} cr)`;
+    approveBtn.addEventListener('click', () => resolveCheckpoint(item.jobId, true));
+
+    const rejectBtn = document.createElement('button');
+    rejectBtn.type = 'button';
+    rejectBtn.className = 'btn btn-secondary btn-compact';
+    rejectBtn.textContent = 'Reject';
+    rejectBtn.addEventListener('click', () => resolveCheckpoint(item.jobId, false));
+
+    actions.append(approveBtn, rejectBtn);
+    wrapper.append(meta, prompt, actions);
+    return wrapper;
+  });
+
+  els.checkpointList.replaceChildren(...nodes);
+}
+
+function renderPopupState(state) {
+  const { config, telemetry, wsConnectionMeta, checkpointQueue, activeSessionMeta } = state;
+
+  const tabState = telemetry?.health?.tabState || 'offline';
+  els.tabStatusPill.dataset.state = tabState;
+  els.tabStatusPill.textContent = TAB_STATE_LABELS[tabState] || 'Offline';
+
+  const wsState = wsConnectionMeta?.state || 'disconnected';
+  els.wsBadge.dataset.ws = wsState;
+  els.wsBadge.textContent = `Relay: ${wsState.charAt(0).toUpperCase()}${wsState.slice(1)}`;
+
+  els.metricAccount.textContent = `${telemetry?.accountAlias || 'FLOW-USER'} · ${telemetry?.planTier || 'UNKNOWN'}`;
+
+  const rem = telemetry?.flowCredits?.remaining;
+  const allow = telemetry?.flowCredits?.monthlyAllowance;
+  els.metricCredits.textContent =
+    rem === null || rem === undefined
+      ? 'Open Flow tab'
+      : allow
+        ? `${rem.toLocaleString()} / ${allow.toLocaleString()}`
+        : `${rem.toLocaleString()} cr`;
+
+  const dailySpent = telemetry?.dailyBudget?.spent ?? 0;
+  const dailyLimit = telemetry?.dailyBudget?.limit ?? config?.dailyCreditLimit ?? 500;
+  els.metricDaily.textContent = `${dailySpent} / ${dailyLimit} cr`;
+
+  const burst = telemetry?.health?.burst10mCount ?? 0;
+  const burstMax = telemetry?.health?.burst10mMax ?? 5;
+  const strikes = telemetry?.health?.strikes403 ?? 0;
+  const strikesMax = telemetry?.health?.maxStrikes403 ?? 2;
+  els.metricHealth.textContent = `${burst}/${burstMax} · ${strikes}/${strikesMax}`;
+
+  if (tabState === 'circuit_open' || tabState === 'captcha_paused') {
+    els.circuitBanner.hidden = false;
+    els.circuitReason.textContent =
+      tabState === 'captcha_paused'
+        ? 'Google Flow requested human verification. Complete it directly in the Flow tab, then reset.'
+        : '2 consecutive HTTP 403 responses tripped the circuit breaker. Inspect Flow tab, then reset.';
+  } else {
+    els.circuitBanner.hidden = true;
+  }
+
+  renderAutonomyMode(config?.autonomyMode || 'checkpoint');
+  renderCheckpoints(checkpointQueue);
+
+  if (activeSessionMeta && activeSessionMeta.expiresAt) {
+    const minsLeft = Math.max(
+      0,
+      Math.round((Date.parse(activeSessionMeta.expiresAt) - Date.now()) / 60_000)
+    );
+    els.sessionTtlBadge.textContent =
+      minsLeft > 0
+        ? `${activeSessionMeta.tokenPreview} · ${minsLeft}m left`
+        : 'Session expired';
+  } else {
+    els.sessionTtlBadge.textContent = 'No active token';
+  }
+
+  if (config) {
+    if (!els.relayUrlInput.value && config.relayUrl) {
+      els.relayUrlInput.value = config.relayUrl;
+    }
+    if (config.hasAdminSecret) {
+      els.adminSecretInput.placeholder = 'Saved (enter new secret to rotate)';
+      els.adminSecretInput.required = false;
+    } else {
+      els.adminSecretInput.required = true;
+    }
+    els.dailyLimitInput.value = String(config.dailyCreditLimit ?? 500);
+    els.sessionCapInput.value = String(config.defaultSessionMaxCredits ?? 150);
+  }
+}
+
+async function loadState() {
+  const res = await chrome.runtime.sendMessage({ type: 'GET_POPUP_STATE' });
+  if (res && res.ok) {
+    renderPopupState(res);
+  }
+}
+
+async function resolveCheckpoint(jobId, approved) {
+  await chrome.runtime.sendMessage({ type: 'RESOLVE_CHECKPOINT', jobId, approved });
+  await loadState();
+}
+
+els.modeCheckpointBtn.addEventListener('click', async () => {
+  renderAutonomyMode('checkpoint');
+  await chrome.runtime.sendMessage({ type: 'SET_AUTONOMY_MODE', autonomyMode: 'checkpoint' });
+  await loadState();
+});
+
+els.modeAutoBtn.addEventListener('click', async () => {
+  renderAutonomyMode('auto');
+  await chrome.runtime.sendMessage({ type: 'SET_AUTONOMY_MODE', autonomyMode: 'auto' });
+  await loadState();
+});
+
+els.resetCircuitBtn.addEventListener('click', async () => {
+  await chrome.runtime.sendMessage({ type: 'RESET_CIRCUIT_BREAKER' });
+  await loadState();
+});
+
+els.relayConfigForm.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  if (!els.relayConfigForm.checkValidity()) {
+    const firstInvalid = els.relayConfigForm.querySelector(':invalid');
+    firstInvalid?.focus();
+    return;
+  }
+
+  els.configStatusMsg.textContent = 'Saving...';
+  const res = await chrome.runtime.sendMessage({
+    type: 'SAVE_POPUP_CONFIG',
+    config: {
+      relayUrl: els.relayUrlInput.value.trim(),
+      adminSecret: els.adminSecretInput.value.trim(),
+      dailyCreditLimit: Number.parseInt(els.dailyLimitInput.value, 10),
+      defaultSessionMaxCredits: Number.parseInt(els.sessionCapInput.value, 10) || 150,
+      autonomyMode:
+        els.modeAutoBtn.getAttribute('aria-checked') === 'true' ? 'auto' : 'checkpoint',
+    },
+  });
+
+  if (!res || !res.ok) {
+    els.configStatusMsg.textContent = res?.error || 'Failed to save configuration.';
+    return;
+  }
+
+  els.adminSecretInput.value = '';
+  els.configStatusMsg.textContent = 'Saved & connecting tunnel.';
+  await loadState();
+});
+
+els.mintTokenForm.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  if (!els.mintTokenForm.checkValidity()) {
+    const firstInvalid = els.mintTokenForm.querySelector(':invalid');
+    firstInvalid?.focus();
+    return;
+  }
+
+  els.mintTokenBtn.disabled = true;
+  els.mintFeedback.hidden = false;
+  els.mintFeedback.textContent = 'Minting 4h scoped token...';
+
+  try {
+    const maxSessionCredits = Number.parseInt(els.sessionCapInput.value, 10);
+    const res = await chrome.runtime.sendMessage({
+      type: 'MINT_SESSION_TOKEN',
+      maxSessionCredits,
+    });
+
+    if (!res || !res.ok) {
+      els.mintFeedback.textContent = res?.error || 'Minting failed. Verify Relay connection.';
+      els.copyTokenBtn.hidden = true;
+      return;
+    }
+
+    lastMintedRawToken = res.token;
+    els.copyTokenBtn.hidden = false;
+
+    let copied = false;
+    try {
+      await navigator.clipboard.writeText(lastMintedRawToken);
+      copied = true;
+    } catch {
+      copied = false;
+    }
+
+    els.mintFeedback.textContent = copied
+      ? `Copied to clipboard: ${res.token.slice(0, 14)}... (${res.maxSessionCredits} cr cap, 4h TTL)`
+      : `Token: ${res.token}`;
+    await loadState();
+  } finally {
+    els.mintTokenBtn.disabled = false;
+  }
+});
+
+els.copyTokenBtn.addEventListener('click', async () => {
+  if (!lastMintedRawToken) return;
+  await navigator.clipboard.writeText(lastMintedRawToken);
+  els.copyTokenBtn.textContent = 'Copied!';
+  setTimeout(() => {
+    els.copyTokenBtn.textContent = 'Copy Token';
+  }, 1_800);
+});
+
+loadState();

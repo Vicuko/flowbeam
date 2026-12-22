@@ -1,0 +1,54 @@
+{
+  "name": "flowbeam",
+  "version": "0.1.0",
+  "description": "Zero-trust Google Flow remote MCP bridge & live credit telemetry — zero cookies leave your browser.",
+  "license": "MIT",
+  "type": "module",
+  "author": "Vicuko",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Vicuko/flowbeam.git"
+  },
+  "homepage": "https://github.com/Vicuko/flowbeam#readme",
+  "bugs": {
+    "url": "https://github.com/Vicuko/flowbeam/issues"
+  },
+  "keywords": [
+    "google-flow",
+    "veo",
+    "omni",
+    "nano-banana",
+    "mcp",
+    "model-context-protocol",
+    "cloudflare-workers",
+    "durable-objects",
+    "chrome-extension",
+    "manifest-v3",
+    "video-generation"
+  ],
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "bin": {
+    "flowbeam": "./bin/flowbeam.mjs"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "plugin.json",
+    "hooks.json",
+    "rules/",
+    "skills/",
+    "assets/",
+    "README.md",
+    "SECURITY.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node ./scripts/security-check.mjs && node --test ./tests/*.test.mjs",
+    "security:check": "node ./scripts/security-check.mjs",
+    "icons:generate": "node ./scripts/generate-icons.mjs",
+    "extension:pack": "node ./scripts/pack-extension.mjs",
+    "prepare": "git config core.hooksPath .githooks || true"
+  }
+}

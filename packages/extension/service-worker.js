@@ -1,0 +1,994 @@
+/**
+ * FlowBeam Manifest V3 Background Service Worker.
+ *
+ * Responsibilities:
+ *  - Registers all Chrome lifecycle, alarm, tab, and message listeners synchronously at top level.
+ *  - Persists all configuration, UTC daily credit ledger, 10-minute rolling burst window,
+ *    consecutive 403 strike count, and Checkpoint approval queue in `chrome.storage` (never
+ *    relying on ephemeral in-memory variables across SW suspension).
+ *  - Maintains an outbound-only `wss://` tunnel to the user's self-hosted Cloudflare Relay (`/v1/ws`).
+ *  - Enforces 15-35s CSPRNG human jitter, daily credit caps, 5-jobs/10m burst ceiling,
+ *    Checkpoint human approval mode, and an immediate 2-strike 403 / challenge circuit breaker.
+ *  - Uploads exported media blobs directly via binary `PUT /v1/assets/:assetId`.
+ */
+
+import {
+  DEFAULT_JITTER_RANGE_MS,
+  DEFAULT_SESSION_TTL_SEC,
+  MAX_BURST_10M,
+  MAX_CONSECUTIVE_403_STRIKES,
+  computeHumanJitterMs,
+  sanitizeAccountTelemetry,
+  validateAgentIntent,
+} from './protocol.js';
+
+const HEARTBEAT_ALARM = 'flowbeam-heartbeat';
+const BURST_WINDOW_MS = 10 * 60 * 1_000;
+const CHECKPOINT_TIMEOUT_MS = 120_000;
+const FLOW_ORIGIN_PATTERN = 'https://flow.google.com/*';
+
+const DEFAULT_CONFIG = Object.freeze({
+  relayUrl: '',
+  adminSecret: '',
+  accountAliasOverride: '',
+  autonomyMode: 'checkpoint', // 'checkpoint' | 'auto'
+  dailyCreditLimit: 500,
+  defaultSessionMaxCredits: 150,
+  defaultSessionTtlSec: DEFAULT_SESSION_TTL_SEC,
+});
+
+// Runtime-only handle for the active WebSocket transport and pending checkpoint resolvers.
+// Durable truth always lives in `chrome.storage.local` and `chrome.storage.session`.
+let activeSocket = null;
+let socketConnecting = false;
+const checkpointResolvers = new Map();
+
+function getUtcDateString() {
+  return new Date().toISOString().slice(0, 10);
+}
+
+/**
+ * Normalizes and validates the user's Relay base URL.
+ * Enforces HTTPS/WSS for all remote hosts; permits HTTP/WS only on 127.0.0.1 / localhost for dev tests.
+ */
+export function normalizeRelayEndpoints(rawUrl) {
+  const trimmed = String(rawUrl || '').trim().replace(/\/+$/, '');
+  if (!trimmed) {
+    return null;
+  }
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+
+  const isLoopback = parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost';
+  if (parsed.protocol !== 'https:' && !(isLoopback && parsed.protocol === 'http:')) {
+    return null;
+  }
+
+  const httpBase = `${parsed.protocol}//${parsed.host}`;
+  const wsProto = parsed.protocol === 'https:' ? 'wss:' : 'ws:';
+  const wsUrl = `${wsProto}//${parsed.host}/v1/ws`;
+  return { httpBase, wsUrl };
+}
+
+async function getConfig() {
+  const { flowbeamConfig = {} } = await chrome.storage.local.get('flowbeamConfig');
+  return {
+    ...DEFAULT_CONFIG,
+    ...flowbeamConfig,
+    autonomyMode: flowbeamConfig.autonomyMode === 'auto' ? 'auto' : 'checkpoint',
+    dailyCreditLimit: Number.isFinite(Number(flowbeamConfig.dailyCreditLimit))
+      ? Math.max(0, Math.min(10_000, Math.floor(Number(flowbeamConfig.dailyCreditLimit))))
+      : DEFAULT_CONFIG.dailyCreditLimit,
+    defaultSessionMaxCredits: Number.isFinite(Number(flowbeamConfig.defaultSessionMaxCredits))
+      ? Math.max(0, Math.min(5_000, Math.floor(Number(flowbeamConfig.defaultSessionMaxCredits))))
+      : DEFAULT_CONFIG.defaultSessionMaxCredits,
+  };
+}
+
+async function getDailyLedger() {
+  const today = getUtcDateString();
+  const { flowbeamDailyLedger } = await chrome.storage.local.get('flowbeamDailyLedger');
+  if (!flowbeamDailyLedger || flowbeamDailyLedger.utcDate !== today) {
+    const fresh = { utcDate: today, spent: 0, lastJobDelta: 0 };
+    await chrome.storage.local.set({ flowbeamDailyLedger: fresh });
+    return fresh;
+  }
+  return {
+    utcDate: today,
+    spent: Math.max(0, Math.floor(Number(flowbeamDailyLedger.spent) || 0)),
+    lastJobDelta: Math.trunc(Number(flowbeamDailyLedger.lastJobDelta) || 0),
+  };
+}
+
+async function recordDailyCreditSpend(creditsCharged) {
+  const delta = Math.max(0, Math.floor(Number(creditsCharged) || 0));
+  const ledger = await getDailyLedger();
+  const updated = {
+    utcDate: ledger.utcDate,
+    spent: ledger.spent + delta,
+    lastJobDelta: -delta,
+  };
+  await chrome.storage.local.set({ flowbeamDailyLedger: updated });
+  return updated;
+}
+
+async function getSafetyState() {
+  const now = Date.now();
+  const { flowbeamSafety = {} } = await chrome.storage.local.get('flowbeamSafety');
+  const rawTimestamps = Array.isArray(flowbeamSafety.burstTimestamps)
+    ? flowbeamSafety.burstTimestamps
+    : [];
+  const burstTimestamps = rawTimestamps.filter(
+    (ts) => Number.isFinite(ts) && now - ts < BURST_WINDOW_MS
+  );
+  const strikes403 = Math.max(0, Math.floor(Number(flowbeamSafety.strikes403) || 0));
+  const circuitOpenReason = String(flowbeamSafety.circuitOpenReason || '');
+
+  if (burstTimestamps.length !== rawTimestamps.length) {
+    await chrome.storage.local.set({
+      flowbeamSafety: { burstTimestamps, strikes403, circuitOpenReason },
+    });
+  }
+  return { burstTimestamps, strikes403, circuitOpenReason };
+}
+
+async function recordGenerationBurst() {
+  const safety = await getSafetyState();
+  const updated = {
+    ...safety,
+    burstTimestamps: [...safety.burstTimestamps, Date.now()],
+    strikes403: 0,
+    circuitOpenReason: '',
+  };
+  await chrome.storage.local.set({ flowbeamSafety: updated });
+  return updated;
+}
+
+async function record403Strike(reason) {
+  const safety = await getSafetyState();
+  const strikes403 = safety.strikes403 + 1;
+  const circuitOpenReason =
+    strikes403 >= MAX_CONSECUTIVE_403_STRIKES
+      ? reason || '2 consecutive HTTP 403 responses tripped the FlowBeam circuit breaker.'
+      : safety.circuitOpenReason;
+  const updated = {
+    ...safety,
+    strikes403,
+    circuitOpenReason,
+  };
+  await chrome.storage.local.set({ flowbeamSafety: updated });
+  return updated;
+}
+
+async function resetCircuitBreaker() {
+  const safety = await getSafetyState();
+  const updated = {
+    ...safety,
+    strikes403: 0,
+    circuitOpenReason: '',
+  };
+  await chrome.storage.local.set({ flowbeamSafety: updated });
+  await refreshAndPublishTelemetry();
+  return updated;
+}
+
+async function updateBadgeForState(telemetry, checkpointCount = 0) {
+  if (checkpointCount > 0) {
+    await chrome.action.setBadgeText({ text: String(checkpointCount) });
+    await chrome.action.setBadgeBackgroundColor({ color: '#D97706' });
+    return;
+  }
+  const tabState = telemetry?.health?.tabState || 'offline';
+  if (tabState === 'circuit_open' || tabState === 'captcha_paused') {
+    await chrome.action.setBadgeText({ text: '!' });
+    await chrome.action.setBadgeBackgroundColor({ color: '#DC2626' });
+  } else if (tabState === 'login_required') {
+    await chrome.action.setBadgeText({ text: 'AUTH' });
+    await chrome.action.setBadgeBackgroundColor({ color: '#D97706' });
+  } else if (tabState === 'connected') {
+    await chrome.action.setBadgeText({ text: 'ON' });
+    await chrome.action.setBadgeBackgroundColor({ color: '#059669' });
+  } else {
+    await chrome.action.setBadgeText({ text: '' });
+  }
+}
+
+async function findActiveFlowTab() {
+  const tabs = await chrome.tabs.query({ url: FLOW_ORIGIN_PATTERN });
+  if (!tabs || tabs.length === 0) {
+    return null;
+  }
+  const activeTab = tabs.find((t) => t.active) || tabs[0];
+  return activeTab || null;
+}
+
+async function dispatchToFlowTab(intent) {
+  const tab = await findActiveFlowTab();
+  if (!tab || typeof tab.id !== 'number') {
+    return {
+      ok: false,
+      code: 'FLOW_TAB_OFFLINE',
+      error: 'No open https://flow.google.com tab found in this Chrome profile.',
+    };
+  }
+
+  try {
+    const response = await chrome.tabs.sendMessage(tab.id, {
+      target: 'FLOWBEAM_CONTENT',
+      intent,
+    });
+    return response || { ok: false, error: 'Empty response from Flow content script.' };
+  } catch {
+    // Content script may not be injected yet if tab was opened prior to extension load
+    try {
+      await chrome.scripting.executeScript({
+        target: { tabId: tab.id },
+        files: ['content-script.js'],
+      });
+      const retryResponse = await chrome.tabs.sendMessage(tab.id, {
+        target: 'FLOWBEAM_CONTENT',
+        intent,
+      });
+      return retryResponse || { ok: false, error: 'No response after content script injection.' };
+    } catch (injectErr) {
+      return {
+        ok: false,
+        code: 'CONTENT_SCRIPT_UNREACHABLE',
+        error: injectErr instanceof Error ? injectErr.message : 'Unable to reach Flow tab.',
+      };
+    }
+  }
+}
+
+async function buildMergedTelemetry(rawTabStatus = null) {
+  const [config, ledger, safety, storedTelemetryObj, sessionObj] = await Promise.all([
+    getConfig(),
+    getDailyLedger(),
+    getSafetyState(),
+    chrome.storage.local.get('flowbeamTelemetry'),
+    chrome.storage.session.get(['activeSessionMeta', 'checkpointQueue']),
+  ]);
+
+  const prev = storedTelemetryObj.flowbeamTelemetry || {};
+  let liveTab = rawTabStatus;
+  if (!liveTab) {
+    const probe = await dispatchToFlowTab({ action: 'flow_status' });
+    if (probe && probe.ok && probe.status) {
+      liveTab = probe.status;
+    } else {
+      liveTab = {
+        tabState: 'offline',
+        accountAlias: prev.accountAlias || 'FLOW-USER',
+        planTier: prev.planTier || 'UNKNOWN',
+        flowCredits: prev.flowCredits || { remaining: null, monthlyAllowance: null },
+        modelsLive: prev.modelsLive || {},
+      };
+    }
+  }
+
+  const circuitTripped =
+    safety.strikes403 >= MAX_CONSECUTIVE_403_STRIKES || Boolean(safety.circuitOpenReason);
+
+  const effectiveTabState = circuitTripped ? 'circuit_open' : liveTab.tabState || 'offline';
+
+  const sessionMeta = sessionObj.activeSessionMeta || {};
+  const remainingTtl = sessionMeta.expiresAt
+    ? Math.max(0, Math.floor((Date.parse(sessionMeta.expiresAt) - Date.now()) / 1_000))
+    : 0;
+
+  const sanitized = sanitizeAccountTelemetry({
+    updatedAt: new Date().toISOString(),
+    accountAlias: config.accountAliasOverride || liveTab.accountAlias || prev.accountAlias || 'FLOW-USER',
+    planTier: liveTab.planTier || prev.planTier || 'UNKNOWN',
+    autonomyMode: config.autonomyMode,
+    flowCredits: {
+      remaining: liveTab.flowCredits?.remaining ?? prev.flowCredits?.remaining ?? null,
+      monthlyAllowance:
+        liveTab.flowCredits?.monthlyAllowance ?? prev.flowCredits?.monthlyAllowance ?? null,
+      lastJobDelta: ledger.lastJobDelta,
+    },
+    sessionBudget: {
+      spent: sessionMeta.spent || 0,
+      limit: sessionMeta.maxSessionCredits || config.defaultSessionMaxCredits,
+      ttlSec: remainingTtl,
+    },
+    dailyBudget: {
+      spent: ledger.spent,
+      limit: config.dailyCreditLimit,
+    },
+    modelsLive:
+      liveTab.modelsLive && Object.keys(liveTab.modelsLive).length > 0
+        ? liveTab.modelsLive
+        : prev.modelsLive || {},
+    health: {
+      tabState: effectiveTabState,
+      burst10mCount: safety.burstTimestamps.length,
+      strikes403: safety.strikes403,
+    },
+  });
+
+  await chrome.storage.local.set({ flowbeamTelemetry: sanitized });
+  const queueLen = Array.isArray(sessionObj.checkpointQueue) ? sessionObj.checkpointQueue.length : 0;
+  await updateBadgeForState(sanitized, queueLen);
+  return sanitized;
+}
+
+async function refreshAndPublishTelemetry(rawTabStatus = null) {
+  const telemetry = await buildMergedTelemetry(rawTabStatus);
+  if (activeSocket && activeSocket.readyState === WebSocket.OPEN) {
+    try {
+      activeSocket.send(JSON.stringify({ type: 'status_snapshot', telemetry }));
+    } catch {
+      // Socket reconnect handled on next heartbeat
+    }
+  }
+  return telemetry;
+}
+
+function base64ToUint8Array(base64) {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+async function uploadAssetBlobToRelay(assetId, contentType, sha256, base64Data) {
+  const config = await getConfig();
+  const endpoints = normalizeRelayEndpoints(config.relayUrl);
+  if (!endpoints || !config.adminSecret) {
+    return { ok: false, error: 'Relay URL or Admin Pairing Secret is not configured.' };
+  }
+
+  const bytes = base64ToUint8Array(base64Data);
+  const blob = new Blob([bytes], { type: contentType || 'application/octet-stream' });
+
+  const uploadUrl = `${endpoints.httpBase}/v1/assets/${encodeURIComponent(assetId)}`;
+  const resp = await fetch(uploadUrl, {
+    method: 'PUT',
+    headers: {
+      Authorization: `Bearer ${config.adminSecret}`,
+      'x-flowbeam-admin-secret': config.adminSecret,
+      'Content-Type': contentType || 'application/octet-stream',
+      'x-flowbeam-sha256': sha256 || '',
+    },
+    body: blob,
+  });
+
+  if (!resp.ok) {
+    return {
+      ok: false,
+      error: `Relay asset upload failed with HTTP ${resp.status}.`,
+    };
+  }
+  return { ok: true };
+}
+
+async function enqueueCheckpointApproval(jobId, intent, quotedCredits) {
+  const { checkpointQueue = [] } = await chrome.storage.session.get('checkpointQueue');
+  const item = {
+    jobId,
+    intent: {
+      action: intent.action,
+      mediaType: intent.mediaType || 'video',
+      model: intent.model || '',
+      maxCredits: intent.maxCredits ?? 50,
+      promptPreview: String(intent.prompt || intent.assetId || '').slice(0, 140),
+    },
+    quotedCredits,
+    createdAt: new Date().toISOString(),
+  };
+
+  const nextQueue = [...checkpointQueue.filter((q) => q.jobId !== jobId), item];
+  await chrome.storage.session.set({ checkpointQueue: nextQueue });
+  const { flowbeamTelemetry } = await chrome.storage.local.get('flowbeamTelemetry');
+  await updateBadgeForState(flowbeamTelemetry, nextQueue.length);
+
+  return new Promise((resolve) => {
+    const timer = setTimeout(async () => {
+      checkpointResolvers.delete(jobId);
+      await removeCheckpointItem(jobId);
+      resolve({ approved: false, reason: 'Checkpoint approval timed out after 120s.' });
+    }, CHECKPOINT_TIMEOUT_MS);
+
+    checkpointResolvers.set(jobId, {
+      resolve: async (decision) => {
+        clearTimeout(timer);
+        checkpointResolvers.delete(jobId);
+        await removeCheckpointItem(jobId);
+        resolve(decision);
+      },
+    });
+  });
+}
+
+async function removeCheckpointItem(jobId) {
+  const { checkpointQueue = [] } = await chrome.storage.session.get('checkpointQueue');
+  const filtered = checkpointQueue.filter((item) => item.jobId !== jobId);
+  await chrome.storage.session.set({ checkpointQueue: filtered });
+  const { flowbeamTelemetry } = await chrome.storage.local.get('flowbeamTelemetry');
+  await updateBadgeForState(flowbeamTelemetry, filtered.length);
+}
+
+async function sleepWithJitter(minMs, maxMs) {
+  const delayMs = computeHumanJitterMs(minMs, maxMs);
+  await chrome.storage.session.set({
+    activeJitter: { delayMs, startedAt: new Date().toISOString() },
+  });
+  await new Promise((resolve) => setTimeout(resolve, delayMs));
+  await chrome.storage.session.remove('activeJitter');
+  return delayMs;
+}
+
+/**
+ * Executes a validated agent intent against the local Flow tab with all 5 Zero-Trust guards.
+ */
+async function executeValidatedIntent(jobId, rawPayload) {
+  const validation = validateAgentIntent(rawPayload);
+  if (!validation.ok) {
+    const telemetry = await refreshAndPublishTelemetry();
+    return { ok: false, error: validation.error, creditsCharged: 0, telemetry };
+  }
+
+  const intent = validation.intent;
+  const [config, ledger, safety] = await Promise.all([
+    getConfig(),
+    getDailyLedger(),
+    getSafetyState(),
+  ]);
+
+  // 1. Read-only intents bypass credit & jitter gates
+  if (intent.action === 'flow_status') {
+    const telemetry = await refreshAndPublishTelemetry();
+    return { ok: true, result: telemetry, creditsCharged: 0, telemetry };
+  }
+
+  if (intent.action === 'flow_list_assets') {
+    const res = await dispatchToFlowTab(intent);
+    const telemetry = await refreshAndPublishTelemetry(res.status || null);
+    if (!res.ok) {
+      return { ok: false, error: res.error, creditsCharged: 0, telemetry };
+    }
+    return {
+      ok: true,
+      result: { assets: res.assets || [], count: res.count || 0 },
+      creditsCharged: 0,
+      telemetry,
+    };
+  }
+
+  // 2. Circuit breaker check before any composer/export interaction
+  if (safety.strikes403 >= MAX_CONSECUTIVE_403_STRIKES || safety.circuitOpenReason) {
+    const telemetry = await refreshAndPublishTelemetry();
+    return {
+      ok: false,
+      error:
+        safety.circuitOpenReason ||
+        'Circuit breaker open after 2 consecutive HTTP 403 responses. Reset in FlowBeam popup after inspecting Flow tab.',
+      creditsCharged: 0,
+      telemetry,
+    };
+  }
+
+  if (intent.action === 'flow_quote') {
+    const quoteRes = await dispatchToFlowTab(intent);
+    const telemetry = await refreshAndPublishTelemetry(quoteRes.status || null);
+    if (!quoteRes.ok) {
+      return { ok: false, error: quoteRes.error, creditsCharged: 0, telemetry };
+    }
+    const { status: _omitted, ...cleanQuote } = quoteRes;
+    return { ok: true, result: cleanQuote, creditsCharged: 0, telemetry };
+  }
+
+  if (intent.action === 'flow_download_asset') {
+    const isPaid4k = intent.exportTier === '4k_upscaled_paid' && intent.allowPaid4k;
+    const requiredCredits = isPaid4k ? 50 : 0;
+
+    if (requiredCredits > 0 && ledger.spent + requiredCredits > config.dailyCreditLimit) {
+      const telemetry = await refreshAndPublishTelemetry();
+      return {
+        ok: false,
+        error: `4K export requires 50 credits, exceeding daily limit (${ledger.spent}/${config.dailyCreditLimit}).`,
+        creditsCharged: 0,
+        telemetry,
+      };
+    }
+
+    if (requiredCredits > 0 && config.autonomyMode === 'checkpoint') {
+      const decision = await enqueueCheckpointApproval(jobId, intent, requiredCredits);
+      if (!decision.approved) {
+        const telemetry = await refreshAndPublishTelemetry();
+        return { ok: false, error: decision.reason || 'Rejected at Checkpoint.', creditsCharged: 0, telemetry };
+      }
+    }
+
+    const dlRes = await dispatchToFlowTab(intent);
+    if (!dlRes.ok) {
+      if (dlRes.httpStatus === 403 || dlRes.code === 'HTTP_403_STRIKE') {
+        await record403Strike(dlRes.error);
+      }
+      const telemetry = await refreshAndPublishTelemetry(dlRes.status || null);
+      return { ok: false, error: dlRes.error, creditsCharged: 0, telemetry };
+    }
+
+    const upload = await uploadAssetBlobToRelay(
+      dlRes.assetId,
+      dlRes.contentType,
+      dlRes.sha256,
+      dlRes.base64Data
+    );
+    if (!upload.ok) {
+      const telemetry = await refreshAndPublishTelemetry(dlRes.status || null);
+      return { ok: false, error: upload.error, creditsCharged: 0, telemetry };
+    }
+
+    if (dlRes.creditsCharged > 0) {
+      await recordDailyCreditSpend(dlRes.creditsCharged);
+    }
+
+    const telemetry = await refreshAndPublishTelemetry(dlRes.status || null);
+    return {
+      ok: true,
+      result: {
+        assetId: dlRes.assetId,
+        exportTier: dlRes.exportTier,
+        contentType: dlRes.contentType,
+        byteLength: dlRes.byteLength,
+        sha256: dlRes.sha256,
+        uploaded: true,
+      },
+      creditsCharged: dlRes.creditsCharged || 0,
+      telemetry,
+    };
+  }
+
+  // 3. flow_generate: enforce 10m burst ceiling, daily credit cap, DOM pre-quote, Checkpoint, and 15-35s CSPRNG jitter
+  if (safety.burstTimestamps.length >= MAX_BURST_10M) {
+    const telemetry = await refreshAndPublishTelemetry();
+    return {
+      ok: false,
+      error: `Rolling 10-minute burst limit reached (${MAX_BURST_10M}/${MAX_BURST_10M} generations). Cooling down to protect Flow account.`,
+      creditsCharged: 0,
+      telemetry,
+    };
+  }
+
+  if (ledger.spent + intent.maxCredits > config.dailyCreditLimit) {
+    const telemetry = await refreshAndPublishTelemetry();
+    return {
+      ok: false,
+      error: `Daily credit ceiling exceeded (${ledger.spent} spent + ${intent.maxCredits} maxCredits > ${config.dailyCreditLimit} daily limit).`,
+      creditsCharged: 0,
+      telemetry,
+    };
+  }
+
+  // Pre-verify live DOM quote before waiting or prompting human Checkpoint
+  const preQuote = await dispatchToFlowTab({ ...intent, action: 'flow_quote' });
+  if (!preQuote.ok) {
+    const telemetry = await refreshAndPublishTelemetry(preQuote.status || null);
+    return { ok: false, error: preQuote.error, creditsCharged: 0, telemetry };
+  }
+  if (!preQuote.withinBudget) {
+    const telemetry = await refreshAndPublishTelemetry(preQuote.status || null);
+    return {
+      ok: false,
+      error: `Live Flow composer quoted ${preQuote.quotedCredits} credits, exceeding intent maxCredits (${intent.maxCredits}).`,
+      creditsCharged: 0,
+      telemetry,
+    };
+  }
+
+  if (config.autonomyMode === 'checkpoint' && preQuote.quotedCredits > 0) {
+    const decision = await enqueueCheckpointApproval(jobId, intent, preQuote.quotedCredits);
+    if (!decision.approved) {
+      const telemetry = await refreshAndPublishTelemetry();
+      return {
+        ok: false,
+        error: decision.reason || 'Generation rejected by user in Checkpoint mode.',
+        creditsCharged: 0,
+        telemetry,
+      };
+    }
+  }
+
+  const jitterAppliedMs = await sleepWithJitter(
+    DEFAULT_JITTER_RANGE_MS.minMs,
+    DEFAULT_JITTER_RANGE_MS.maxMs
+  );
+
+  const genRes = await dispatchToFlowTab(intent);
+  if (!genRes.ok) {
+    if (genRes.httpStatus === 403 || genRes.code === 'HTTP_403_STRIKE') {
+      await record403Strike(genRes.error);
+    }
+    const telemetry = await refreshAndPublishTelemetry(genRes.status || null);
+    return { ok: false, error: genRes.error, creditsCharged: 0, telemetry };
+  }
+
+  await recordGenerationBurst();
+  const charged = Math.max(0, Math.floor(Number(genRes.creditsCharged) || 0));
+  if (charged > 0) {
+    await recordDailyCreditSpend(charged);
+  }
+
+  const telemetry = await refreshAndPublishTelemetry(genRes.status || null);
+  return {
+    ok: true,
+    result: {
+      asset: genRes.asset,
+      quotedCredits: genRes.quotedCredits,
+      creditsCharged: charged,
+      jitterAppliedMs,
+    },
+    creditsCharged: charged,
+    telemetry,
+  };
+}
+
+async function setWsMeta(patch) {
+  const { wsConnectionMeta = {} } = await chrome.storage.session.get('wsConnectionMeta');
+  const next = {
+    ...wsConnectionMeta,
+    ...patch,
+    updatedAt: new Date().toISOString(),
+  };
+  await chrome.storage.session.set({ wsConnectionMeta: next });
+  return next;
+}
+
+async function ensureRelayWebSocket(forceReconnect = false) {
+  if (forceReconnect && activeSocket) {
+    try {
+      activeSocket.close(1000, 'Config updated');
+    } catch {
+      // Ignore close error on stale socket
+    }
+    activeSocket = null;
+  }
+
+  if (
+    activeSocket &&
+    (activeSocket.readyState === WebSocket.OPEN || activeSocket.readyState === WebSocket.CONNECTING)
+  ) {
+    return { ok: true, state: activeSocket.readyState === WebSocket.OPEN ? 'connected' : 'connecting' };
+  }
+
+  if (socketConnecting) {
+    return { ok: true, state: 'connecting' };
+  }
+
+  const config = await getConfig();
+  const endpoints = normalizeRelayEndpoints(config.relayUrl);
+  if (!endpoints || !config.adminSecret) {
+    await setWsMeta({ state: 'unconfigured', lastError: '' });
+    return { ok: false, state: 'unconfigured' };
+  }
+
+  socketConnecting = true;
+  await setWsMeta({ state: 'connecting', relayOrigin: endpoints.httpBase, lastError: '' });
+
+  try {
+    const ws = new WebSocket(endpoints.wsUrl, [
+      'flowbeam-v1',
+      `flowbeam-secret.${config.adminSecret}`,
+    ]);
+    activeSocket = ws;
+
+    ws.addEventListener('open', async () => {
+      socketConnecting = false;
+      await setWsMeta({ state: 'connected', lastHeartbeatAt: new Date().toISOString(), lastError: '' });
+      await refreshAndPublishTelemetry();
+    });
+
+    ws.addEventListener('message', (event) => {
+      (async () => {
+        let msg;
+        try {
+          msg = JSON.parse(String(event.data || '{}'));
+        } catch {
+          return;
+        }
+
+        if (msg.type === 'ping') {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: 'pong', ts: new Date().toISOString() }));
+          }
+          return;
+        }
+
+        if (msg.type === 'job_dispatch' || msg.type === 'intent') {
+          const jobId = String(msg.jobId || '');
+          const intentPayload = msg.intent || msg.payload || {};
+          if (!jobId) return;
+
+          const outcome = await executeValidatedIntent(jobId, intentPayload);
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(
+              JSON.stringify({
+                type: 'job_result',
+                jobId,
+                ok: outcome.ok,
+                ...(outcome.ok ? { result: outcome.result } : { error: outcome.error }),
+                creditsCharged: outcome.creditsCharged || 0,
+                telemetry: outcome.telemetry,
+              })
+            );
+          }
+        }
+      })();
+    });
+
+    ws.addEventListener('close', async (ev) => {
+      socketConnecting = false;
+      if (activeSocket === ws) {
+        activeSocket = null;
+      }
+      await setWsMeta({
+        state: 'disconnected',
+        lastError: ev.reason ? `Closed (${ev.code}): ${ev.reason}` : `Closed (${ev.code})`,
+      });
+    });
+
+    ws.addEventListener('error', async () => {
+      socketConnecting = false;
+      await setWsMeta({
+        state: 'error',
+        lastError: 'WebSocket connection failed. Check Relay URL and Admin Pairing Secret.',
+      });
+    });
+
+    return { ok: true, state: 'connecting' };
+  } catch (err) {
+    socketConnecting = false;
+    activeSocket = null;
+    const message = err instanceof Error ? err.message : 'Unable to initialize WebSocket.';
+    await setWsMeta({ state: 'error', lastError: message });
+    return { ok: false, state: 'error', error: message };
+  }
+}
+
+async function mintScopedSessionToken(options = {}) {
+  const config = await getConfig();
+  const endpoints = normalizeRelayEndpoints(config.relayUrl);
+  if (!endpoints || !config.adminSecret) {
+    return {
+      ok: false,
+      error: 'Save a valid HTTPS Relay URL and Admin Pairing Secret before minting a token.',
+    };
+  }
+
+  const telemetry = await buildMergedTelemetry();
+  const ttlSec = Number.isInteger(options.ttlSec) ? options.ttlSec : DEFAULT_SESSION_TTL_SEC;
+  const maxSessionCredits = Number.isInteger(options.maxSessionCredits)
+    ? options.maxSessionCredits
+    : config.defaultSessionMaxCredits;
+
+  const resp = await fetch(`${endpoints.httpBase}/v1/sessions`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${config.adminSecret}`,
+      'x-flowbeam-admin-secret': config.adminSecret,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      ttlSec,
+      maxSessionCredits,
+      accountAlias: telemetry.accountAlias,
+    }),
+  });
+
+  let data = null;
+  try {
+    data = await resp.json();
+  } catch {
+    data = null;
+  }
+
+  if (!resp.ok || !data || typeof data.token !== 'string') {
+    return {
+      ok: false,
+      error: data?.error || `Relay POST /v1/sessions returned HTTP ${resp.status}.`,
+    };
+  }
+
+  const activeSessionMeta = {
+    tokenPreview: `${data.token.slice(0, 13)}...${data.token.slice(-4)}`,
+    maxSessionCredits,
+    spent: 0,
+    ttlSec,
+    expiresAt: data.expiresAt || new Date(Date.now() + ttlSec * 1_000).toISOString(),
+    mintedAt: new Date().toISOString(),
+  };
+  await chrome.storage.session.set({ activeSessionMeta });
+  await refreshAndPublishTelemetry();
+
+  return {
+    ok: true,
+    token: data.token,
+    expiresAt: activeSessionMeta.expiresAt,
+    maxSessionCredits,
+    ttlSec,
+  };
+}
+
+// ============================================================================
+// Top-Level Synchronous Chrome Event Listener Registrations (Mandatory MV3)
+// ============================================================================
+
+chrome.runtime.onInstalled.addListener((details) => {
+  (async () => {
+    if (details.reason === 'install') {
+      await chrome.storage.local.set({ flowbeamConfig: { ...DEFAULT_CONFIG } });
+    }
+    await chrome.alarms.create(HEARTBEAT_ALARM, { periodInMinutes: 0.5 });
+    await refreshAndPublishTelemetry();
+    await ensureRelayWebSocket();
+  })();
+});
+
+chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm.name !== HEARTBEAT_ALARM) return;
+  (async () => {
+    await ensureRelayWebSocket();
+    await refreshAndPublishTelemetry();
+  })();
+});
+
+chrome.tabs.onUpdated.addListener((_tabId, changeInfo, tab) => {
+  if (changeInfo.status !== 'complete') return;
+  if (!tab.url || !tab.url.startsWith('https://flow.google.com/')) return;
+  (async () => {
+    await refreshAndPublishTelemetry();
+    await ensureRelayWebSocket();
+  })();
+});
+
+chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  (async () => {
+    try {
+      const type = message?.type;
+
+      if (type === 'FLOW_CONTENT_TELEMETRY') {
+        const telemetry = await refreshAndPublishTelemetry(message.status || null);
+        await ensureRelayWebSocket();
+        sendResponse({ ok: true, telemetry });
+        return;
+      }
+
+      if (type === 'GET_POPUP_STATE') {
+        await chrome.alarms.create(HEARTBEAT_ALARM, { periodInMinutes: 0.5 });
+        const [config, telemetry, sessionStore] = await Promise.all([
+          getConfig(),
+          refreshAndPublishTelemetry(),
+          chrome.storage.session.get([
+            'wsConnectionMeta',
+            'checkpointQueue',
+            'activeSessionMeta',
+            'activeJitter',
+          ]),
+        ]);
+        sendResponse({
+          ok: true,
+          config: {
+            ...config,
+            hasAdminSecret: Boolean(config.adminSecret),
+            adminSecret: '', // Never echo stored admin secret back to UI DOM
+          },
+          telemetry,
+          wsConnectionMeta: sessionStore.wsConnectionMeta || { state: 'disconnected' },
+          checkpointQueue: sessionStore.checkpointQueue || [],
+          activeSessionMeta: sessionStore.activeSessionMeta || null,
+          activeJitter: sessionStore.activeJitter || null,
+        });
+        return;
+      }
+
+      if (type === 'SAVE_POPUP_CONFIG') {
+        const current = await getConfig();
+        const incoming = message.config || {};
+        const endpoints = normalizeRelayEndpoints(incoming.relayUrl);
+        if (!endpoints) {
+          sendResponse({
+            ok: false,
+            error: 'Relay URL must be a valid https:// origin (or http://127.0.0.1 for local dev).',
+          });
+          return;
+        }
+
+        const nextSecret =
+          typeof incoming.adminSecret === 'string' && incoming.adminSecret.trim().length > 0
+            ? incoming.adminSecret.trim()
+            : current.adminSecret;
+
+        if (!nextSecret || nextSecret.length < 16) {
+          sendResponse({
+            ok: false,
+            error: 'Admin Pairing Secret must be at least 16 characters.',
+          });
+          return;
+        }
+
+        const updatedConfig = {
+          relayUrl: endpoints.httpBase,
+          adminSecret: nextSecret,
+          accountAliasOverride: String(incoming.accountAliasOverride || '')
+            .replace(/[^A-Za-z0-9_-]/g, '')
+            .slice(0, 24),
+          autonomyMode: incoming.autonomyMode === 'auto' ? 'auto' : 'checkpoint',
+          dailyCreditLimit: Math.max(
+            0,
+            Math.min(10_000, Math.floor(Number(incoming.dailyCreditLimit) || 500))
+          ),
+          defaultSessionMaxCredits: Math.max(
+            0,
+            Math.min(5_000, Math.floor(Number(incoming.defaultSessionMaxCredits) || 150))
+          ),
+          defaultSessionTtlSec: DEFAULT_SESSION_TTL_SEC,
+        };
+
+        await chrome.storage.local.set({ flowbeamConfig: updatedConfig });
+        await ensureRelayWebSocket(true);
+        const telemetry = await refreshAndPublishTelemetry();
+        sendResponse({ ok: true, telemetry });
+        return;
+      }
+
+      if (type === 'SET_AUTONOMY_MODE') {
+        const current = await getConfig();
+        const autonomyMode = message.autonomyMode === 'auto' ? 'auto' : 'checkpoint';
+        await chrome.storage.local.set({
+          flowbeamConfig: { ...current, autonomyMode },
+        });
+        const telemetry = await refreshAndPublishTelemetry();
+        sendResponse({ ok: true, autonomyMode, telemetry });
+        return;
+      }
+
+      if (type === 'MINT_SESSION_TOKEN') {
+        const minted = await mintScopedSessionToken({
+          maxSessionCredits: message.maxSessionCredits,
+          ttlSec: DEFAULT_SESSION_TTL_SEC,
+        });
+        sendResponse(minted);
+        return;
+      }
+
+      if (type === 'RESOLVE_CHECKPOINT') {
+        const jobId = String(message.jobId || '');
+        const approved = Boolean(message.approved);
+        const entry = checkpointResolvers.get(jobId);
+        if (entry) {
+          await entry.resolve({
+            approved,
+            reason: approved ? '' : 'Rejected by user in FlowBeam popup.',
+          });
+        } else {
+          await removeCheckpointItem(jobId);
+        }
+        sendResponse({ ok: true });
+        return;
+      }
+
+      if (type === 'RESET_CIRCUIT_BREAKER') {
+        const safety = await resetCircuitBreaker();
+        sendResponse({ ok: true, safety });
+        return;
+      }
+
+      sendResponse({ ok: false, error: `Unknown message type "${String(type)}".` });
+    } catch (err) {
+      sendResponse({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Service worker message handler failed.',
+      });
+    }
+  })();
+
+  return true;
+});

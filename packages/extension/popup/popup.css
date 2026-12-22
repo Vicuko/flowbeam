@@ -1,0 +1,468 @@
+/* FlowBeam MV3 Popup Stylesheet — Adaptive Light/Dark Theme & Accessible Validation */
+
+:root {
+  color-scheme: light dark;
+
+  /* Raw light & dark palette tokens */
+  --bg-canvas-light: #f5f7fb;
+  --bg-canvas-dark: #0b0f1d;
+
+  --bg-card-light: #ffffff;
+  --bg-card-dark: #13192e;
+
+  --bg-subtle-light: #eef2f9;
+  --bg-subtle-dark: #1b233f;
+
+  --border-light: #d7dfef;
+  --border-dark: #283358;
+
+  --text-primary-light: #0f172a;
+  --text-primary-dark: #f1f5f9;
+
+  --text-muted-light: #475569;
+  --text-muted-dark: #94a3b8;
+
+  --brand-light: #2563eb;
+  --brand-dark: #38bdf8;
+
+  --brand-fg-light: #ffffff;
+  --brand-fg-dark: #061423;
+
+  --danger-light: #c5221f;
+  --danger-dark: #f87171;
+
+  --danger-bg-light: #fce8e6;
+  --danger-bg-dark: #37151b;
+
+  --ok-light: #137333;
+  --ok-dark: #34d399;
+
+  --warn-light: #b06000;
+  --warn-dark: #fbbf24;
+
+  --scroll-thumb-light: #7b88a1;
+  --scroll-thumb-dark: #607094;
+  --scroll-track-light: #eef2f9;
+  --scroll-track-dark: #11172a;
+
+  /* Default (light) bindings */
+  --bg-canvas: var(--bg-canvas-light);
+  --bg-card: var(--bg-card-light);
+  --bg-subtle: var(--bg-subtle-light);
+  --border-color: var(--border-light);
+  --text-primary: var(--text-primary-light);
+  --text-muted: var(--text-muted-light);
+  --brand-color: var(--brand-light);
+  --brand-fg: var(--brand-fg-light);
+  --danger-color: var(--danger-light);
+  --danger-bg: var(--danger-bg-light);
+  --ok-color: var(--ok-light);
+  --warn-color: var(--warn-light);
+  --scroll-thumb: var(--scroll-thumb-light);
+  --scroll-track: var(--scroll-track-light);
+
+  /* Fallback for browsers without light-dark() */
+  @media (prefers-color-scheme: dark) {
+    --bg-canvas: var(--bg-canvas-dark);
+    --bg-card: var(--bg-card-dark);
+    --bg-subtle: var(--bg-subtle-dark);
+    --border-color: var(--border-dark);
+    --text-primary: var(--text-primary-dark);
+    --text-muted: var(--text-muted-dark);
+    --brand-color: var(--brand-dark);
+    --brand-fg: var(--brand-fg-dark);
+    --danger-color: var(--danger-dark);
+    --danger-bg: var(--danger-bg-dark);
+    --ok-color: var(--ok-dark);
+    --warn-color: var(--warn-dark);
+    --scroll-thumb: var(--scroll-thumb-dark);
+    --scroll-track: var(--scroll-track-dark);
+  }
+
+  /* Native CSS light-dark() automatic color resolution */
+  @supports (color: light-dark(white, black)) {
+    --bg-canvas: light-dark(var(--bg-canvas-light), var(--bg-canvas-dark));
+    --bg-card: light-dark(var(--bg-card-light), var(--bg-card-dark));
+    --bg-subtle: light-dark(var(--bg-subtle-light), var(--bg-subtle-dark));
+    --border-color: light-dark(var(--border-light), var(--border-dark));
+    --text-primary: light-dark(var(--text-primary-light), var(--text-primary-dark));
+    --text-muted: light-dark(var(--text-muted-light), var(--text-muted-dark));
+    --brand-color: light-dark(var(--brand-light), var(--brand-dark));
+    --brand-fg: light-dark(var(--brand-fg-light), var(--brand-fg-dark));
+    --danger-color: light-dark(var(--danger-light), var(--danger-dark));
+    --danger-bg: light-dark(var(--danger-bg-light), var(--danger-bg-dark));
+    --ok-color: light-dark(var(--ok-light), var(--ok-dark));
+    --warn-color: light-dark(var(--warn-light), var(--warn-dark));
+    --scroll-thumb: light-dark(var(--scroll-thumb-light), var(--scroll-thumb-dark));
+    --scroll-track: light-dark(var(--scroll-track-light), var(--scroll-track-dark));
+  }
+
+  accent-color: var(--brand-color);
+  scrollbar-color: var(--scroll-thumb) var(--scroll-track);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  width: 380px;
+  min-height: 480px;
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 12px 14px;
+  background-color: var(--bg-card);
+  border-bottom: 1px solid var(--border-color);
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+
+.brand-icon {
+  border-radius: 6px;
+  flex-shrink: 0;
+}
+
+.brand-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+
+.brand-sub {
+  margin: 0;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.status-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  border: 1px solid var(--border-color);
+  background-color: var(--bg-subtle);
+}
+
+.status-pill[data-state="connected"] {
+  color: var(--ok-color);
+  border-color: var(--ok-color);
+}
+
+.status-pill[data-state="login_required"] {
+  color: var(--warn-color);
+  border-color: var(--warn-color);
+}
+
+.status-pill[data-state="captcha_paused"],
+.status-pill[data-state="circuit_open"] {
+  color: var(--danger-color);
+  border-color: var(--danger-color);
+  background-color: var(--danger-bg);
+}
+
+.deck {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px 12px 14px;
+}
+
+.card {
+  background-color: var(--bg-card);
+  border: 1px solid var(--border-color);
+  border-radius: 10px;
+  padding: 11px 12px;
+}
+
+.card-accent {
+  border-color: var(--warn-color);
+}
+
+.card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.card-title {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+}
+
+.micro-badge {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background-color: var(--bg-subtle);
+  color: var(--text-muted);
+}
+
+.micro-badge[data-ws="connected"] {
+  color: var(--ok-color);
+}
+
+.micro-badge[data-ws="error"] {
+  color: var(--danger-color);
+}
+
+.metrics-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 7px;
+}
+
+.metric-box {
+  background-color: var(--bg-subtle);
+  border-radius: 7px;
+  padding: 7px 9px;
+}
+
+.metric-label {
+  display: block;
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+.metric-value {
+  display: block;
+  margin-top: 2px;
+  font-size: 12.5px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.alert-banner {
+  margin-top: 8px;
+  padding: 8px 9px;
+  border-radius: 7px;
+  background-color: var(--danger-bg);
+  border: 1px solid var(--danger-color);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.alert-text {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--danger-color);
+}
+
+.segmented {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  background-color: var(--bg-subtle);
+  padding: 4px;
+  border-radius: 8px;
+}
+
+.segment-btn {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12px;
+  font-weight: 600;
+  padding: 6px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.segment-btn[aria-checked="true"] {
+  background-color: var(--bg-card);
+  color: var(--text-primary);
+  border-color: var(--brand-color);
+}
+
+.helper-note {
+  margin: 6px 0 0;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.stack-form {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+}
+
+.field label {
+  font-size: 12px;
+  font-weight: 600;
+  margin-bottom: 2px;
+}
+
+.hint {
+  display: block;
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-bottom: 4px;
+}
+
+.field input {
+  width: 100%;
+  padding: 7px 9px;
+  border-radius: 6px;
+  border: 1px solid var(--border-color);
+  background-color: var(--bg-subtle);
+  color: var(--text-primary);
+  font-size: 12.5px;
+}
+
+.field input:focus-visible,
+.btn:focus-visible,
+.segment-btn:focus-visible {
+  outline: 2px solid var(--brand-color);
+  outline-offset: 1px;
+}
+
+.error-msg {
+  display: none;
+  margin-top: 4px;
+  padding: 4px 7px;
+  border-radius: 5px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--danger-color);
+  background-color: var(--danger-bg);
+}
+
+/* Show error state ONLY after user interaction (:user-invalid + JS fallback) */
+:is(:user-invalid, .user-invalid-fallback) {
+  border-color: var(--danger-color) !important;
+  background-color: var(--danger-bg) !important;
+}
+
+:is(:user-invalid, .user-invalid-fallback) + .error-msg {
+  display: block;
+}
+
+.field input:is(:user-valid, .user-valid-fallback) {
+  border-color: var(--ok-color);
+}
+
+.row-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.btn {
+  appearance: none;
+  border-radius: 7px;
+  padding: 7px 11px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  border: 1px solid var(--border-color);
+}
+
+.btn-primary {
+  background-color: var(--brand-color);
+  color: var(--brand-fg);
+  border-color: var(--brand-color);
+}
+
+.btn-secondary {
+  background-color: var(--bg-subtle);
+  color: var(--text-primary);
+}
+
+.btn-compact {
+  padding: 4px 8px;
+  font-size: 11px;
+  flex-shrink: 0;
+}
+
+.btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.token-output {
+  display: block;
+  margin-top: 8px;
+  padding: 7px 9px;
+  border-radius: 6px;
+  background-color: var(--bg-subtle);
+  border: 1px solid var(--border-color);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  word-break: break-all;
+}
+
+.inline-status {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.checkpoint-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.checkpoint-item {
+  padding: 8px;
+  border-radius: 7px;
+  background-color: var(--bg-subtle);
+  border: 1px solid var(--border-color);
+}
+
+.checkpoint-meta {
+  font-size: 11.5px;
+  font-weight: 600;
+  margin-bottom: 3px;
+}
+
+.checkpoint-prompt {
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-bottom: 6px;
+  word-break: break-word;
+}
+
+/* Visually hidden live-region utility that remains accessible to screen readers */
+.visually-hidden:where(:not(:focus-within, :active)) {
+  position: absolute !important;
+  clip-path: inset(50%) !important;
+  overflow: hidden !important;
+  width: 1px !important;
+  height: 1px !important;
+  margin: -1px !important;
+  padding: 0 !important;
+  border: 0 !important;
+  white-space: nowrap !important;
+}

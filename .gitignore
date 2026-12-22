@@ -1,0 +1,28 @@
+# Dependencies & build outputs
+node_modules/
+dist/
+build/
+*.tgz
+*.crx
+*.pem
+packages/extension/flowbeam-extension.zip
+
+# Secrets, environment & local runtime state (NEVER COMMIT)
+.env
+.env.*
+!.env.example
+.dev.vars
+.dev.vars.*
+!.dev.vars.example
+.wrangler/
+*.key
+*.secret
+*.token
+.flowbeam/
+
+# OS & editor artifacts
+.DS_Store
+Thumbs.db
+*.swp
+*.log
+coverage/

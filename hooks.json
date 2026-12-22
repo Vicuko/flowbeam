@@ -1,0 +1,11 @@
+{
+  "flowbeam-credit-telemetry": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node ./scripts/pre-invocation-status.mjs",
+        "timeout": 3
+      }
+    ]
+  }
+}

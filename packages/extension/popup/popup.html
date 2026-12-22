@@ -1,0 +1,221 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="light dark">
+    <title>FlowBeam Control Deck</title>
+    <link rel="stylesheet" href="popup.css">
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <img src="../icons/icon-48.png" alt="" width="24" height="24" class="brand-icon">
+        <div>
+          <h1 class="brand-title">FlowBeam</h1>
+          <p class="brand-sub">Zero-Trust Google Flow Bridge</p>
+        </div>
+      </div>
+      <span id="tab-status-pill" class="status-pill" data-state="offline">Offline</span>
+    </header>
+
+    <main class="deck">
+      <!-- Live Flow Account & Credit Telemetry -->
+      <section class="card" aria-labelledby="telemetry-heading">
+        <div class="card-header">
+          <h2 id="telemetry-heading" class="card-title">Live Flow Telemetry</h2>
+          <span id="ws-badge" class="micro-badge" data-ws="disconnected">Relay: Disconnected</span>
+        </div>
+
+        <div class="metrics-grid">
+          <div class="metric-box">
+            <span class="metric-label">Account · Plan</span>
+            <strong id="metric-account" class="metric-value">FLOW-USER · UNKNOWN</strong>
+          </div>
+          <div class="metric-box">
+            <span class="metric-label">Flow Credits Left</span>
+            <strong id="metric-credits" class="metric-value">—</strong>
+          </div>
+          <div class="metric-box">
+            <span class="metric-label">Daily Cap (UTC)</span>
+            <strong id="metric-daily" class="metric-value">0 / 500 cr</strong>
+          </div>
+          <div class="metric-box">
+            <span class="metric-label">Burst 10m · 403 Strikes</span>
+            <strong id="metric-health" class="metric-value">0/5 · 0/2</strong>
+          </div>
+        </div>
+
+        <div id="circuit-banner" class="alert-banner" hidden>
+          <p id="circuit-reason" class="alert-text">
+            Safety circuit paused automation. Inspect your Google Flow tab first.
+          </p>
+          <button type="button" id="reset-circuit-btn" class="btn btn-secondary btn-compact">
+            Reset Circuit
+          </button>
+        </div>
+      </section>
+
+      <!-- Pending Checkpoint Approvals -->
+      <section id="checkpoint-card" class="card card-accent" aria-labelledby="checkpoint-heading" hidden>
+        <div class="card-header">
+          <h2 id="checkpoint-heading" class="card-title">Checkpoint Approval Required</h2>
+          <span id="checkpoint-count" class="micro-badge">1 pending</span>
+        </div>
+        <div id="checkpoint-list" class="checkpoint-list"></div>
+      </section>
+
+      <!-- Autonomy Mode Switch -->
+      <section class="card" aria-labelledby="autonomy-heading">
+        <div class="card-header">
+          <h2 id="autonomy-heading" class="card-title">Autonomy Mode</h2>
+        </div>
+        <div class="segmented" role="radiogroup" aria-labelledby="autonomy-heading">
+          <button
+            type="button"
+            id="mode-checkpoint-btn"
+            class="segment-btn"
+            role="radio"
+            aria-checked="true"
+            data-mode="checkpoint"
+          >
+            Checkpoint (Safe)
+          </button>
+          <button
+            type="button"
+            id="mode-auto-btn"
+            class="segment-btn"
+            role="radio"
+            aria-checked="false"
+            data-mode="auto"
+          >
+            Full-Auto
+          </button>
+        </div>
+        <p class="helper-note">
+          Checkpoint prompts before spending credits; Full-Auto runs within your session &amp; daily caps with 15–35s human jitter.
+        </p>
+      </section>
+
+      <!-- 1-Click Scoped 4h Agent Token Minting -->
+      <section class="card" aria-labelledby="mint-heading">
+        <div class="card-header">
+          <h2 id="mint-heading" class="card-title">Scoped Agent Session (4h TTL)</h2>
+          <span id="session-ttl-badge" class="micro-badge">No active token</span>
+        </div>
+
+        <form id="mint-token-form" class="stack-form">
+          <div class="field">
+            <label for="session-cap-input">Session Credit Allowance</label>
+            <span id="session-cap-hint" class="hint">Max Flow credits this 4-hour token can spend (1–5000).</span>
+            <input
+              type="number"
+              id="session-cap-input"
+              name="maxSessionCredits"
+              required
+              min="1"
+              max="5000"
+              step="1"
+              value="150"
+              aria-invalid="false"
+              aria-describedby="session-cap-hint"
+              data-error="session-cap-error"
+            >
+            <div id="session-cap-error" class="error-msg">
+              <span role="img" aria-label="Error">!</span> Enter a whole credit allowance between 1 and 5000.
+            </div>
+          </div>
+
+          <div class="row-actions">
+            <button type="submit" id="mint-token-btn" class="btn btn-primary">
+              Mint 4h Agent Token
+            </button>
+            <button type="button" id="copy-token-btn" class="btn btn-secondary" hidden>
+              Copy Token
+            </button>
+          </div>
+        </form>
+
+        <output id="mint-feedback" class="token-output" aria-live="polite" hidden></output>
+      </section>
+
+      <!-- Relay & Daily Budget Setup -->
+      <section class="card" aria-labelledby="config-heading">
+        <div class="card-header">
+          <h2 id="config-heading" class="card-title">Relay &amp; Daily Budget</h2>
+        </div>
+
+        <form id="relay-config-form" class="stack-form">
+          <div class="field">
+            <label for="relay-url-input">Self-Hosted Relay URL</label>
+            <span id="relay-url-hint" class="hint">Format: https://flowbeam-relay.your-subdomain.workers.dev</span>
+            <input
+              type="url"
+              id="relay-url-input"
+              name="relayUrl"
+              required
+              pattern="https://.+|http://(127\.0\.0\.1|localhost)(:[0-9]+)?.*"
+              placeholder="https://flowbeam-relay.your-subdomain.workers.dev"
+              autocomplete="url"
+              aria-invalid="false"
+              aria-describedby="relay-url-hint"
+              data-error="relay-url-error"
+            >
+            <div id="relay-url-error" class="error-msg">
+              <span role="img" aria-label="Error">!</span> Enter an HTTPS Relay URL (for example https://flowbeam-relay.your-subdomain.workers.dev).
+            </div>
+          </div>
+
+          <div class="field">
+            <label for="admin-secret-input">Admin Pairing Secret</label>
+            <span id="admin-secret-hint" class="hint">At least 16 characters matching ADMIN_PAIRING_SECRET on your Worker.</span>
+            <input
+              type="password"
+              id="admin-secret-input"
+              name="adminSecret"
+              minlength="16"
+              placeholder="Enter or update ADMIN_PAIRING_SECRET"
+              autocomplete="off"
+              aria-invalid="false"
+              aria-describedby="admin-secret-hint"
+              data-error="admin-secret-error"
+            >
+            <div id="admin-secret-error" class="error-msg">
+              <span role="img" aria-label="Error">!</span> Enter an Admin Pairing Secret with at least 16 characters.
+            </div>
+          </div>
+
+          <div class="field">
+            <label for="daily-limit-input">Daily Credit Ceiling (UTC)</label>
+            <span id="daily-limit-hint" class="hint">Hard daily safeguard across all remote sessions (0–10000 credits).</span>
+            <input
+              type="number"
+              id="daily-limit-input"
+              name="dailyCreditLimit"
+              required
+              min="0"
+              max="10000"
+              step="1"
+              value="500"
+              aria-invalid="false"
+              aria-describedby="daily-limit-hint"
+              data-error="daily-limit-error"
+            >
+            <div id="daily-limit-error" class="error-msg">
+              <span role="img" aria-label="Error">!</span> Enter a whole daily credit limit between 0 and 10000.
+            </div>
+          </div>
+
+          <div class="row-actions">
+            <button type="submit" id="save-config-btn" class="btn btn-secondary">
+              Save &amp; Connect Relay
+            </button>
+            <span id="config-status-msg" class="inline-status" aria-live="polite"></span>
+          </div>
+        </form>
+      </section>
+    </main>
+
+    <script type="module" src="popup.js"></script>
+  </body>
+</html>
