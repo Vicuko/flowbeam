@@ -29,11 +29,11 @@ FlowBeam uses Chrome's built-in local extension storage (`chrome.storage.local` 
 
 Until you explicitly enter and save your own `FLOWBEAM_RELAY_URL` and `ADMIN_PAIRING_SECRET` in the FlowBeam popup, the Extension makes **zero** external network requests.
 
-Once configured by you, the Extension opens an outbound encrypted `wss://` connection solely to your specified `FLOWBEAM_RELAY_URL` to exchange:
+Once configured by you, the Extension opens an outbound encrypted `wss://` connection solely to your specified `FLOWBEAM_RELAY_URL` — authenticating via replay-guarded `HMAC-SHA256` handshake tickets (`flowbeam-hmac.*`) derived from `ADMIN_PAIRING_SECRET` rather than transmitting the raw secret in cleartext subprotocols or redundant headers — to exchange:
 
 1. **PII-Masked Credit Telemetry:** Opaque account alias, plan tier (`FREE`, `PRO`, `ULTRA`), remaining Flow credits, active model credit costs, daily/session budget counters, and tab health status (`connected`, `offline`, `login_required`, `captcha_paused`, `circuit_open`).
 2. **Typed Command Results:** Credit quotes and generation completion metadata requested by an agent holding a valid, short-lived `FLOWBEAM_RELAY_TOKEN` that you minted.
-3. **Requested Media Exports:** Binary image or video files from `https://flow.google.com/*` uploaded via `PUT /v1/assets/:assetId` to your self-hosted relay only when explicitly requested by an authorized `flow_download_asset` action.
+3. **Requested Media Exports:** Binary image or video files fetched strictly from same-origin `blob:` URLs or allowlisted Google Flow media hosts (`flow.google.com`, `*.googleusercontent.com`, `*.googleapis.com`, `*.ggpht.com`, `*.gstatic.com`) with post-redirect validation and a `50 MB` cap, uploaded via `PUT /v1/assets/:assetId` to your self-hosted relay only when explicitly requested by an authorized `flow_download_asset` action.
 
 ## 5. Third-Party Services
 
