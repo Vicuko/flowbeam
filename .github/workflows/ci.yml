@@ -31,6 +31,9 @@ jobs:
       - name: Run Node 22 test suite
         run: npm test
 
+      - name: Validate MV3 extension packaging
+        run: npm run extension:pack
+
       - name: Install Cloudflare Relay dependencies
         working-directory: packages/relay
         run: npm install --no-audit --no-fund
