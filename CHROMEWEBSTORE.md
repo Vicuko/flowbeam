@@ -72,9 +72,10 @@ English
 ## Self-Hosted Relay Endpoints & Environment Reference
 
 For reviewers and self-hosting operators auditing network traffic from `packages/extension`:
-- Outbound WebSocket tunnel: `GET /v1/ws` on the user-configured `FLOWBEAM_RELAY_URL` authenticated with `ADMIN_PAIRING_SECRET`.
+- Outbound WebSocket tunnel: `GET /v1/ws` on the user-configured `FLOWBEAM_RELAY_URL`, authenticated with replay-guarded `HMAC-SHA256` handshake tickets (`flowbeam-hmac.*`) derived from `ADMIN_PAIRING_SECRET` rather than sending the raw secret in cleartext subprotocols or duplicate headers.
 - Scoped 4-hour token minting: `POST /v1/sessions` returning a short-lived `FLOWBEAM_RELAY_TOKEN` (`fbm_sess_<hex>`).
 - Relay client & MCP endpoints consumed downstream: `GET /v1/status`, `POST /v1/intents`, `PUT /v1/assets/:assetId`, `GET /v1/assets/:assetId`, and `POST /mcp`.
+- Media export confinement: asset fetches run strictly against same-origin `blob:` URLs or allowlisted Google Flow media hosts (`flow.google.com`, `*.googleusercontent.com`, `*.googleapis.com`, `*.ggpht.com`, `*.gstatic.com`), revalidate post-redirect URLs, and enforce a `50 MB` export cap.
 - Packaging validation command: `npm run extension:pack` (`node ./scripts/pack-extension.mjs`).
 
 ## Privacy & Data Use
