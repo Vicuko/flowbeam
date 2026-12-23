@@ -14,19 +14,22 @@ import {
   RELAY_SERVICE_NAME,
   RELAY_VERSION,
   ValidatedIntent,
+  IncrementalSha256,
+  bytesToHex,
   generateJobId,
   generateSecureToken,
   isValidAssetId,
   sanitizeAccountTelemetry,
-  sha256BytesHex,
   sha256Hex,
   validateAgentIntent,
   verifySecretConstantTime,
+  verifyWsHmacSignatureConstantTime,
 } from "./protocol";
 
 export interface Env {
   RELAY_DO: DurableObjectNamespace<FlowBeamRelayDO>;
   ADMIN_PAIRING_SECRET: string;
+  ALLOWED_EXTENSION_IDS?: string;
 }
 
 type SessionRow = {
@@ -58,6 +61,15 @@ type PendingJobRow = {
 
 type ReservedSumRow = {
   total_reserved: number | null;
+  active_count: number | null;
+};
+
+type AuthFailureRow = {
+  fail_count: number;
+};
+
+type NonceRow = {
+  nonce: string;
 };
 
 type EphemeralAssetRow = {
@@ -119,6 +131,14 @@ const MIN_JOB_TIMEOUT_MS = 1_000;
 const MAX_JOB_TIMEOUT_MS = 180_000;
 const MAX_JSON_BODY_BYTES = 65_536;
 const MAX_WS_FRAME_BYTES = 1_048_576;
+const EXTENSION_ORIGIN_PATTERN = /^chrome-extension:\/\/([a-p]{32})$/;
+const EXTENSION_ID_PATTERN = /^[a-p]{32}$/;
+const WS_HMAC_MAX_SKEW_MS = 300_000;
+const WS_NONCE_TTL_MS = 600_000;
+const AUTH_FAILURE_LIMIT_PER_MIN = 10;
+const AUTH_FAILURE_RETENTION_MIN = 5;
+const MAX_JSONRPC_BATCH = 20;
+const MAX_CONCURRENT_JOBS = 8;
 
 const MCP_TOOLS = [
   {
@@ -216,20 +236,44 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
-export function buildCorsHeaders(request: Request): Headers {
+export function isAllowedExtensionOrigin(origin: string | null, env?: Env): boolean {
+  if (!origin) return false;
+  const match = EXTENSION_ORIGIN_PATTERN.exec(origin);
+  if (!match) return false;
+  const extId = match[1];
+  if (!extId) return false;
+
+  const rawAllowed = env?.ALLOWED_EXTENSION_IDS;
+  if (typeof rawAllowed === "string" && rawAllowed.trim().length > 0) {
+    const allowedSet = new Set(
+      rawAllowed
+        .split(",")
+        .map((part) => part.trim())
+        .filter((id) => EXTENSION_ID_PATTERN.test(id))
+    );
+    return allowedSet.has(extId);
+  }
+  return true;
+}
+
+export function buildCorsHeaders(request: Request, env?: Env): Headers {
   const headers = new Headers({
     "Cache-Control": "no-store",
+    "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
+    "Referrer-Policy": "no-referrer",
+    "Strict-Transport-Security": "max-age=63072000; includeSubDomains",
+    "Vary": "Origin",
     "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
   });
   const origin = request.headers.get("Origin");
-  if (origin && /^chrome-extension:\/\/[a-p]{32}$/.test(origin)) {
+  if (origin && isAllowedExtensionOrigin(origin, env)) {
     headers.set("Access-Control-Allow-Origin", origin);
     headers.set("Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS");
     headers.set(
       "Access-Control-Allow-Headers",
       "Authorization, Content-Type, X-FlowBeam-Admin-Secret, X-FlowBeam-Account-Alias, X-FlowBeam-Sha256, X-FlowBeam-Timeout-Ms, MCP-Protocol-Version"
     );
-    headers.set("Vary", "Origin");
   }
   return headers;
 }
@@ -238,9 +282,10 @@ export function jsonResponse(
   request: Request,
   body: unknown,
   status = 200,
-  extraHeaders?: Record<string, string>
+  extraHeaders?: Record<string, string>,
+  env?: Env
 ): Response {
-  const headers = buildCorsHeaders(request);
+  const headers = buildCorsHeaders(request, env);
   headers.set("Content-Type", "application/json; charset=utf-8");
   if (extraHeaders) {
     for (const [key, val] of Object.entries(extraHeaders)) {
@@ -257,12 +302,28 @@ export function extractBearerToken(request: Request): string | null {
   return match?.[1] ?? null;
 }
 
+export interface WsHmacTicket {
+  tsMsStr: string;
+  tsMs: number;
+  nonceHex: string;
+  sigHex: string;
+}
+
+export interface AdminAuthCandidate {
+  secret: string | null;
+  hmacTicket: WsHmacTicket | null;
+  sawHmacTicket: boolean;
+  echoSubprotocol: string | null;
+}
+
 export function extractAdminCandidate(
   request: Request,
   allowWebSocketProtocols = false
-): { secret: string | null; echoSubprotocol: string | null } {
+): AdminAuthCandidate {
   let echoSubprotocol: string | null = null;
   let protocolSecret: string | null = null;
+  let hmacTicket: WsHmacTicket | null = null;
+  let sawHmacTicket = false;
 
   if (allowWebSocketProtocols) {
     const rawProtocols = request.headers.get("Sec-WebSocket-Protocol");
@@ -271,6 +332,26 @@ export function extractAdminCandidate(
         const part = rawPart.trim();
         if (part === "flowbeam-v1" || part === "flowbeam") {
           echoSubprotocol = part;
+        } else if (part.startsWith("flowbeam-hmac.")) {
+          sawHmacTicket = true;
+          const segments = part.split(".");
+          if (segments.length === 4) {
+            const tsMsStr = segments[1] ?? "";
+            const nonceHex = segments[2] ?? "";
+            const sigHex = segments[3] ?? "";
+            if (
+              /^\d{10,16}$/.test(tsMsStr) &&
+              /^[a-f0-9]{16,64}$/i.test(nonceHex) &&
+              /^[a-f0-9]{64}$/i.test(sigHex)
+            ) {
+              hmacTicket = {
+                tsMsStr,
+                tsMs: Number(tsMsStr),
+                nonceHex,
+                sigHex: sigHex.toLowerCase(),
+              };
+            }
+          }
         } else if (part.startsWith("flowbeam-secret.")) {
           protocolSecret = part.slice("flowbeam-secret.".length);
         } else if (part.startsWith("bearer.")) {
@@ -283,7 +364,7 @@ export function extractAdminCandidate(
   const bearer = extractBearerToken(request);
   const headerSecret = request.headers.get("x-flowbeam-admin-secret")?.trim() ?? null;
   const secret = bearer ?? headerSecret ?? protocolSecret;
-  return { secret, echoSubprotocol };
+  return { secret, hmacTicket, sawHmacTicket, echoSubprotocol };
 }
 
 async function readBoundedJson(
@@ -407,12 +488,23 @@ export class FlowBeamRelayDO extends DurableObject<Env> {
         chunk_blob BLOB NOT NULL,
         PRIMARY KEY (asset_id, chunk_index)
       );
+
+      CREATE TABLE IF NOT EXISTS ws_nonces (
+        nonce TEXT PRIMARY KEY,
+        expires_at_ms INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_ws_nonces_expires ON ws_nonces(expires_at_ms);
+
+      CREATE TABLE IF NOT EXISTS auth_failures (
+        bucket_min INTEGER PRIMARY KEY,
+        fail_count INTEGER NOT NULL DEFAULT 0
+      );
     `);
   }
 
   override async fetch(request: Request): Promise<Response> {
     if (request.method === "OPTIONS") {
-      return new Response(null, { status: 204, headers: buildCorsHeaders(request) });
+      return new Response(null, { status: 204, headers: buildCorsHeaders(request, this.env) });
     }
 
     const url = new URL(request.url);
@@ -420,11 +512,17 @@ export class FlowBeamRelayDO extends DurableObject<Env> {
 
     try {
       if (request.method === "GET" && pathname === "/health") {
-        return jsonResponse(request, {
-          ok: true,
-          service: RELAY_SERVICE_NAME,
-          version: RELAY_VERSION,
-        });
+        return jsonResponse(
+          request,
+          {
+            ok: true,
+            service: RELAY_SERVICE_NAME,
+            version: RELAY_VERSION,
+          },
+          200,
+          undefined,
+          this.env
+        );
       }
 
       if (request.method === "POST" && pathname === "/v1/sessions") {
@@ -451,7 +549,7 @@ export class FlowBeamRelayDO extends DurableObject<Env> {
         if (request.method === "GET") {
           return await this.handleGetAsset(request, assetId);
         }
-        return jsonResponse(request, { ok: false, error: "Method not allowed." }, 405);
+        return jsonResponse(request, { ok: false, error: "Method not allowed." }, 405, undefined, this.env);
       }
 
       if (pathname === "/mcp") {
@@ -462,11 +560,12 @@ export class FlowBeamRelayDO extends DurableObject<Env> {
           request,
           { ok: false, error: "Use POST /mcp for MCP Streamable HTTP JSON-RPC 2.0." },
           405,
-          { Allow: "POST, OPTIONS" }
+          { Allow: "POST, OPTIONS" },
+          this.env
         );
       }
 
-      return jsonResponse(request, { ok: false, error: "Not found." }, 404);
+      return jsonResponse(request, { ok: false, error: "Not found." }, 404, undefined, this.env);
     } catch (error) {
       const message = error instanceof Error ? error.message : "Unexpected relay error";
       console.error(
@@ -478,7 +577,7 @@ export class FlowBeamRelayDO extends DurableObject<Env> {
           error: message,
         })
       );
-      return jsonResponse(request, { ok: false, error: "Internal relay error." }, 500);
+      return jsonResponse(request, { ok: false, error: "Internal relay error." }, 500, undefined, this.env);
     }
   }
 
@@ -491,12 +590,115 @@ export class FlowBeamRelayDO extends DurableObject<Env> {
     );
   }
 
+  private isAuthRateLimited(): boolean {
+    const bucketMin = Math.floor(Date.now() / 60_000);
+    const rows = this.ctx.storage.sql
+      .exec<AuthFailureRow>(
+        "SELECT fail_count FROM auth_failures WHERE bucket_min = ? LIMIT 1",
+        bucketMin
+      )
+      .toArray();
+    return Number(rows[0]?.fail_count ?? 0) >= AUTH_FAILURE_LIMIT_PER_MIN;
+  }
+
+  private async recordAuthFailure(): Promise<void> {
+    const bucketMin = Math.floor(Date.now() / 60_000);
+    this.ctx.storage.sql.exec(
+      `INSERT INTO auth_failures (bucket_min, fail_count)
+       VALUES (?, 1)
+       ON CONFLICT(bucket_min) DO UPDATE SET fail_count = fail_count + 1`,
+      bucketMin
+    );
+    await this.scheduleNextPurgeAlarm((bucketMin + AUTH_FAILURE_RETENTION_MIN + 1) * 60_000);
+  }
+
+  private authRateLimitResponse(request: Request, isMcp = false): Response {
+    const message = "Too many failed authentication attempts; retry in 60s.";
+    if (isMcp) {
+      return jsonResponse(
+        request,
+        {
+          jsonrpc: "2.0",
+          id: null,
+          error: { code: -32001, message },
+        },
+        429,
+        { "Retry-After": "60" },
+        this.env
+      );
+    }
+    return jsonResponse(
+      request,
+      { ok: false, error: message },
+      429,
+      { "Retry-After": "60" },
+      this.env
+    );
+  }
+
   private async verifyAdmin(
     request: Request,
     allowWebSocketProtocols = false
   ): Promise<{ authorized: boolean; echoSubprotocol: string | null }> {
-    const { secret, echoSubprotocol } = extractAdminCandidate(request, allowWebSocketProtocols);
-    if (!this.isAdminConfigured() || !secret) {
+    const { secret, hmacTicket, sawHmacTicket, echoSubprotocol } = extractAdminCandidate(
+      request,
+      allowWebSocketProtocols
+    );
+    if (!this.isAdminConfigured()) {
+      return { authorized: false, echoSubprotocol };
+    }
+
+    if (allowWebSocketProtocols && sawHmacTicket) {
+      if (!hmacTicket) {
+        return { authorized: false, echoSubprotocol };
+      }
+      const now = Date.now();
+      if (!Number.isSafeInteger(hmacTicket.tsMs) || Math.abs(now - hmacTicket.tsMs) > WS_HMAC_MAX_SKEW_MS) {
+        return { authorized: false, echoSubprotocol };
+      }
+
+      const sigValid = await verifyWsHmacSignatureConstantTime(
+        this.env.ADMIN_PAIRING_SECRET,
+        hmacTicket.tsMsStr,
+        hmacTicket.nonceHex,
+        hmacTicket.sigHex
+      );
+      if (!sigValid) {
+        return { authorized: false, echoSubprotocol };
+      }
+
+      const nonceKey = hmacTicket.nonceHex.toLowerCase();
+      const nonceNow = Date.now();
+      const nonceExpiryMs = nonceNow + WS_NONCE_TTL_MS;
+      const inserted = this.ctx.storage.transactionSync(() => {
+        const existing = this.ctx.storage.sql
+          .exec<NonceRow>(
+            "SELECT nonce FROM ws_nonces WHERE nonce = ? AND expires_at_ms > ? LIMIT 1",
+            nonceKey,
+            nonceNow
+          )
+          .toArray();
+        if (existing.length > 0) {
+          return false;
+        }
+        this.ctx.storage.sql.exec(
+          `INSERT INTO ws_nonces (nonce, expires_at_ms)
+           VALUES (?, ?)
+           ON CONFLICT(nonce) DO UPDATE SET expires_at_ms = excluded.expires_at_ms`,
+          nonceKey,
+          nonceExpiryMs
+        );
+        return true;
+      });
+      if (!inserted) {
+        return { authorized: false, echoSubprotocol };
+      }
+
+      await this.scheduleNextPurgeAlarm(nonceExpiryMs);
+      return { authorized: true, echoSubprotocol };
+    }
+
+    if (!secret) {
       return { authorized: false, echoSubprotocol };
     }
     const authorized = await verifySecretConstantTime(secret, this.env.ADMIN_PAIRING_SECRET);
@@ -636,6 +838,7 @@ export class FlowBeamRelayDO extends DurableObject<Env> {
 
   override async alarm(): Promise<void> {
     const now = Date.now();
+    const authCutoffBucket = Math.floor(now / 60_000) - AUTH_FAILURE_RETENTION_MIN;
 
     this.ctx.storage.transactionSync(() => {
       this.ctx.storage.sql.exec(
@@ -651,6 +854,8 @@ export class FlowBeamRelayDO extends DurableObject<Env> {
         "DELETE FROM sessions WHERE expires_at_ms <= ? OR revoked != 0",
         now
       );
+      this.ctx.storage.sql.exec("DELETE FROM ws_nonces WHERE expires_at_ms <= ?", now);
+      this.ctx.storage.sql.exec("DELETE FROM auth_failures WHERE bucket_min < ?", authCutoffBucket);
     });
 
     const nextRows = this.ctx.storage.sql
@@ -661,6 +866,10 @@ export class FlowBeamRelayDO extends DurableObject<Env> {
            SELECT MIN(expires_at_ms) AS next_exp FROM pending_jobs
            UNION ALL
            SELECT MIN(expires_at_ms) AS next_exp FROM sessions
+           UNION ALL
+           SELECT MIN(expires_at_ms) AS next_exp FROM ws_nonces
+           UNION ALL
+           SELECT (MIN(bucket_min) + ${AUTH_FAILURE_RETENTION_MIN + 1}) * 60000 AS next_exp FROM auth_failures
          ) WHERE next_exp IS NOT NULL`
       )
       .toArray();
@@ -676,21 +885,34 @@ export class FlowBeamRelayDO extends DurableObject<Env> {
       return jsonResponse(
         request,
         { ok: false, error: "Relay ADMIN_PAIRING_SECRET is not configured." },
-        503
+        503,
+        undefined,
+        this.env
       );
+    }
+
+    if (this.isAuthRateLimited()) {
+      return this.authRateLimitResponse(request);
     }
 
     const { authorized } = await this.verifyAdmin(request, false);
     if (!authorized) {
-      return jsonResponse(request, { ok: false, error: "Unauthorized." }, 401);
+      await this.recordAuthFailure();
+      return jsonResponse(request, { ok: false, error: "Unauthorized." }, 401, undefined, this.env);
     }
 
     const parsed = await readBoundedJson(request, true);
     if (!parsed.ok) {
-      return jsonResponse(request, { ok: false, error: parsed.error }, parsed.status);
+      return jsonResponse(request, { ok: false, error: parsed.error }, parsed.status, undefined, this.env);
     }
     if (!isPlainRecord(parsed.data)) {
-      return jsonResponse(request, { ok: false, error: "Session request must be a JSON object." }, 400);
+      return jsonResponse(
+        request,
+        { ok: false, error: "Session request must be a JSON object." },
+        400,
+        undefined,
+        this.env
+      );
     }
 
     const body = parsed.data;
@@ -699,7 +921,9 @@ export class FlowBeamRelayDO extends DurableObject<Env> {
       return jsonResponse(
         request,
         { ok: false, error: `ttlSec must be an integer between 1 and ${MAX_SESSION_TTL_SEC}.` },
-        400
+        400,
+        undefined,
+        this.env
       );
     }
 
@@ -718,7 +942,9 @@ export class FlowBeamRelayDO extends DurableObject<Env> {
           ok: false,
           error: "maxSessionCredits must be an integer between 0 and 100000.",
         },
-        400
+        400,
+        undefined,
+        this.env
       );
     }
 
@@ -754,27 +980,59 @@ export class FlowBeamRelayDO extends DurableObject<Env> {
         maxSessionCredits,
         accountAlias: sanitizedAlias,
       },
-      201
+      201,
+      undefined,
+      this.env
     );
   }
 
   private async handleWebSocketUpgrade(request: Request): Promise<Response> {
+    const origin = request.headers.get("Origin");
+    if (origin !== null && !isAllowedExtensionOrigin(origin, this.env)) {
+      return jsonResponse(
+        request,
+        { ok: false, error: "Forbidden WebSocket Origin" },
+        403,
+        undefined,
+        this.env
+      );
+    }
+
     if (!this.isAdminConfigured()) {
       return jsonResponse(
         request,
         { ok: false, error: "Relay ADMIN_PAIRING_SECRET is not configured." },
-        503
+        503,
+        undefined,
+        this.env
       );
+    }
+
+    if (this.isAuthRateLimited()) {
+      return this.authRateLimitResponse(request);
     }
 
     const { authorized, echoSubprotocol } = await this.verifyAdmin(request, true);
     if (!authorized) {
-      return jsonResponse(request, { ok: false, error: "Unauthorized WebSocket upgrade." }, 401);
+      await this.recordAuthFailure();
+      return jsonResponse(
+        request,
+        { ok: false, error: "Unauthorized WebSocket upgrade." },
+        401,
+        undefined,
+        this.env
+      );
     }
 
     const upgradeHeader = request.headers.get("Upgrade");
     if (!upgradeHeader || upgradeHeader.toLowerCase() !== "websocket") {
-      return jsonResponse(request, { ok: false, error: "Expected Upgrade: websocket." }, 426);
+      return jsonResponse(
+        request,
+        { ok: false, error: "Expected Upgrade: websocket." },
+        426,
+        undefined,
+        this.env
+      );
     }
 
     const pair = new WebSocketPair();
@@ -926,29 +1184,47 @@ export class FlowBeamRelayDO extends DurableObject<Env> {
   }
 
   private async handleGetStatus(request: Request): Promise<Response> {
+    if (this.isAuthRateLimited()) {
+      return this.authRateLimitResponse(request);
+    }
+
     const bearer = extractBearerToken(request);
     let session: SessionRow | null = null;
 
     if (bearer && bearer.startsWith("fbm_sess_")) {
       session = await this.verifySessionToken(bearer);
       if (!session) {
-        return jsonResponse(request, { ok: false, error: "Invalid or expired session token." }, 401);
+        await this.recordAuthFailure();
+        return jsonResponse(
+          request,
+          { ok: false, error: "Invalid or expired session token." },
+          401,
+          undefined,
+          this.env
+        );
       }
     } else {
       const { authorized } = await this.verifyAdmin(request, false);
       if (!authorized) {
-        return jsonResponse(request, { ok: false, error: "Unauthorized." }, 401);
+        await this.recordAuthFailure();
+        return jsonResponse(request, { ok: false, error: "Unauthorized." }, 401, undefined, this.env);
       }
     }
 
     const merged = this.buildMergedTelemetry(session);
     const extensionConnected = this.getActiveExtensionSockets().length > 0;
 
-    return jsonResponse(request, {
-      ok: true,
-      extensionConnected,
-      ...merged,
-    });
+    return jsonResponse(
+      request,
+      {
+        ok: true,
+        extensionConnected,
+        ...merged,
+      },
+      200,
+      undefined,
+      this.env
+    );
   }
 
   private getRequiredCreditReservation(intent: ValidatedIntent): number {
@@ -976,36 +1252,103 @@ export class FlowBeamRelayDO extends DurableObject<Env> {
   ): Promise<{ status: number; payload: Record<string, unknown> }> {
     const now = Date.now();
     const requiredCredits = this.getRequiredCreditReservation(intent);
-
-    const freshSession = this.getSessionByHash(session.token_hash) ?? session;
-    const reservedRows = this.ctx.storage.sql
-      .exec<ReservedSumRow>(
-        `SELECT COALESCE(SUM(reserved_credits), 0) AS total_reserved
-         FROM pending_jobs
-         WHERE token_hash = ? AND status = 'pending' AND expires_at_ms > ?`,
-        freshSession.token_hash,
-        now
-      )
-      .toArray();
-    const inFlightReserved = Number(reservedRows[0]?.total_reserved ?? 0);
-
-    if (freshSession.spent_credits + inFlightReserved + requiredCredits > freshSession.max_credits) {
-      const telemetry = this.buildMergedTelemetry(freshSession);
-      return {
-        status: 402,
-        payload: {
-          ok: false,
-          code: "SESSION_BUDGET_EXCEEDED",
-          action: intent.action,
-          error: `Session credit budget exceeded: spent=${freshSession.spent_credits}, reserved=${inFlightReserved}, requested=${requiredCredits}, limit=${freshSession.max_credits}.`,
-          _telemetry: telemetry,
-        },
-      };
-    }
-
     const activeSockets = this.getActiveExtensionSockets();
-    if (activeSockets.length === 0) {
-      const telemetry = this.buildMergedTelemetry(freshSession);
+    const targetSocket = activeSockets[activeSockets.length - 1] ?? null;
+    const jobId = generateJobId();
+    const expiresAtMs = now + timeoutMs;
+
+    type ReserveOutcome =
+      | { ok: true; session: SessionRow }
+      | { ok: false; kind: "expired"; session: SessionRow | null }
+      | { ok: false; kind: "budget"; session: SessionRow; inFlightReserved: number }
+      | { ok: false; kind: "offline"; session: SessionRow }
+      | { ok: false; kind: "concurrency"; session: SessionRow; inFlightCount: number };
+
+    const reserve = this.ctx.storage.transactionSync((): ReserveOutcome => {
+      const currentSession = this.getSessionByHash(session.token_hash);
+      if (!currentSession || currentSession.revoked !== 0 || currentSession.expires_at_ms <= now) {
+        return { ok: false, kind: "expired", session: currentSession };
+      }
+
+      const reservedRows = this.ctx.storage.sql
+        .exec<ReservedSumRow>(
+          `SELECT COALESCE(SUM(reserved_credits), 0) AS total_reserved,
+                  COUNT(*) AS active_count
+           FROM pending_jobs
+           WHERE token_hash = ? AND status = 'pending' AND expires_at_ms > ?`,
+          currentSession.token_hash,
+          now
+        )
+        .toArray();
+      const inFlightReserved = Number(reservedRows[0]?.total_reserved ?? 0);
+      const inFlightCount = Number(reservedRows[0]?.active_count ?? 0);
+
+      if (currentSession.spent_credits + inFlightReserved + requiredCredits > currentSession.max_credits) {
+        return { ok: false, kind: "budget", session: currentSession, inFlightReserved };
+      }
+
+      if (!targetSocket) {
+        return { ok: false, kind: "offline", session: currentSession };
+      }
+
+      if (inFlightCount >= MAX_CONCURRENT_JOBS) {
+        return { ok: false, kind: "concurrency", session: currentSession, inFlightCount };
+      }
+
+      this.ctx.storage.sql.exec(
+        `INSERT INTO pending_jobs (
+           job_id, token_hash, action, intent_json, reserved_credits, status, credits_charged, created_at_ms, expires_at_ms
+         ) VALUES (?, ?, ?, ?, ?, 'pending', 0, ?, ?)`,
+        jobId,
+        currentSession.token_hash,
+        intent.action,
+        JSON.stringify(intent),
+        requiredCredits,
+        now,
+        expiresAtMs
+      );
+
+      return { ok: true, session: currentSession };
+    });
+
+    if (!reserve.ok) {
+      const telemetry = this.buildMergedTelemetry(reserve.session ?? session);
+      if (reserve.kind === "expired") {
+        return {
+          status: 401,
+          payload: {
+            ok: false,
+            code: "SESSION_EXPIRED",
+            action: intent.action,
+            error: "Session token expired or revoked.",
+            _telemetry: telemetry,
+          },
+        };
+      }
+      if (reserve.kind === "budget") {
+        return {
+          status: 402,
+          payload: {
+            ok: false,
+            code: "SESSION_BUDGET_EXCEEDED",
+            action: intent.action,
+            error: `Session credit budget exceeded: spent=${reserve.session.spent_credits}, reserved=${reserve.inFlightReserved}, requested=${requiredCredits}, limit=${reserve.session.max_credits}.`,
+            _telemetry: telemetry,
+          },
+        };
+      }
+      if (reserve.kind === "concurrency") {
+        return {
+          status: 429,
+          payload: {
+            ok: false,
+            code: "TOO_MANY_CONCURRENT_JOBS",
+            action: intent.action,
+            error: `Too many concurrent in-flight jobs (${reserve.inFlightCount}/${MAX_CONCURRENT_JOBS}); retry shortly.`,
+            _telemetry: telemetry,
+          },
+        };
+      }
       if (intent.action === "flow_status") {
         return {
           status: 200,
@@ -1030,8 +1373,9 @@ export class FlowBeamRelayDO extends DurableObject<Env> {
       };
     }
 
-    const targetSocket = activeSockets[activeSockets.length - 1];
+    const freshSession = reserve.session;
     if (!targetSocket) {
+      this.ctx.storage.sql.exec("DELETE FROM pending_jobs WHERE job_id = ?", jobId);
       const telemetry = this.buildMergedTelemetry(freshSession);
       return {
         status: 503,
@@ -1044,22 +1388,6 @@ export class FlowBeamRelayDO extends DurableObject<Env> {
         },
       };
     }
-
-    const jobId = generateJobId();
-    const expiresAtMs = now + timeoutMs;
-
-    this.ctx.storage.sql.exec(
-      `INSERT INTO pending_jobs (
-         job_id, token_hash, action, intent_json, reserved_credits, status, credits_charged, created_at_ms, expires_at_ms
-       ) VALUES (?, ?, ?, ?, ?, 'pending', 0, ?, ?)`,
-      jobId,
-      freshSession.token_hash,
-      intent.action,
-      JSON.stringify(intent),
-      requiredCredits,
-      now,
-      expiresAtMs
-    );
 
     await this.scheduleNextPurgeAlarm(expiresAtMs);
 
@@ -1142,15 +1470,26 @@ export class FlowBeamRelayDO extends DurableObject<Env> {
   }
 
   private async handlePostIntent(request: Request): Promise<Response> {
+    if (this.isAuthRateLimited()) {
+      return this.authRateLimitResponse(request);
+    }
+
     const bearer = extractBearerToken(request);
     const session = await this.verifySessionToken(bearer);
     if (!session) {
-      return jsonResponse(request, { ok: false, error: "Invalid or expired session token." }, 401);
+      await this.recordAuthFailure();
+      return jsonResponse(
+        request,
+        { ok: false, error: "Invalid or expired session token." },
+        401,
+        undefined,
+        this.env
+      );
     }
 
     const parsed = await readBoundedJson(request, false);
     if (!parsed.ok) {
-      return jsonResponse(request, { ok: false, error: parsed.error }, parsed.status);
+      return jsonResponse(request, { ok: false, error: parsed.error }, parsed.status, undefined, this.env);
     }
 
     const validation = validateAgentIntent(parsed.data);
@@ -1162,7 +1501,9 @@ export class FlowBeamRelayDO extends DurableObject<Env> {
           error: validation.error,
           _telemetry: this.buildMergedTelemetry(session),
         },
-        400
+        400,
+        undefined,
+        this.env
       );
     }
 
@@ -1172,7 +1513,13 @@ export class FlowBeamRelayDO extends DurableObject<Env> {
       validation.intent,
       timeoutMs
     );
-    return jsonResponse(request, payload, status);
+    return jsonResponse(
+      request,
+      payload,
+      status,
+      status === 429 ? { "Retry-After": "5" } : undefined,
+      this.env
+    );
   }
 
   private async handlePutAsset(request: Request, assetId: string): Promise<Response> {
@@ -1180,25 +1527,58 @@ export class FlowBeamRelayDO extends DurableObject<Env> {
       return jsonResponse(
         request,
         { ok: false, error: "Relay ADMIN_PAIRING_SECRET is not configured." },
-        503
+        503,
+        undefined,
+        this.env
       );
+    }
+
+    if (this.isAuthRateLimited()) {
+      return this.authRateLimitResponse(request);
     }
 
     const { authorized } = await this.verifyAdmin(request, false);
     if (!authorized) {
-      return jsonResponse(request, { ok: false, error: "Unauthorized asset upload." }, 401);
+      await this.recordAuthFailure();
+      return jsonResponse(
+        request,
+        { ok: false, error: "Unauthorized asset upload." },
+        401,
+        undefined,
+        this.env
+      );
     }
 
     if (!isValidAssetId(assetId)) {
       return jsonResponse(
         request,
         { ok: false, error: "assetId must be a safe alphanumeric identifier." },
-        400
+        400,
+        undefined,
+        this.env
       );
     }
 
     if (!request.body) {
-      return jsonResponse(request, { ok: false, error: "Asset binary stream is required." }, 400);
+      return jsonResponse(
+        request,
+        { ok: false, error: "Asset binary stream is required." },
+        400,
+        undefined,
+        this.env
+      );
+    }
+
+    const rawSha256Header = request.headers.get("x-flowbeam-sha256");
+    const headerSha256 = rawSha256Header ? rawSha256Header.trim().toLowerCase() : "";
+    if (headerSha256.length > 0 && !/^[a-f0-9]{64}$/.test(headerSha256)) {
+      return jsonResponse(
+        request,
+        { ok: false, error: "Invalid x-flowbeam-sha256 header; expected 64 hex characters." },
+        422,
+        undefined,
+        this.env
+      );
     }
 
     const contentLengthHeader = request.headers.get("Content-Length");
@@ -1208,7 +1588,9 @@ export class FlowBeamRelayDO extends DurableObject<Env> {
         return jsonResponse(
           request,
           { ok: false, error: "Asset exceeds maximum 50 MB relay cache limit." },
-          413
+          413,
+          undefined,
+          this.env
         );
       }
     }
@@ -1234,11 +1616,26 @@ export class FlowBeamRelayDO extends DurableObject<Env> {
     });
 
     const reader = request.body.getReader();
+    const digestStream =
+      typeof crypto.DigestStream === "function" ? new crypto.DigestStream("SHA-256") : null;
+    const digestWriter = digestStream ? digestStream.getWriter() : null;
+    const fallbackHasher = digestStream ? null : new IncrementalSha256();
+    if (digestStream) {
+      void digestStream.digest.catch(() => {});
+    }
+
     let buffer = new Uint8Array(ASSET_CHUNK_BYTES);
     let bufferedBytes = 0;
     let totalBytes = 0;
     let chunkIndex = 0;
-    const chunkDigests: string[] = [];
+    let computedSha256 = "";
+
+    const cleanupAssetChunks = (): void => {
+      this.ctx.storage.transactionSync(() => {
+        this.ctx.storage.sql.exec("DELETE FROM ephemeral_asset_chunks WHERE asset_id = ?", assetId);
+        this.ctx.storage.sql.exec("DELETE FROM ephemeral_assets WHERE asset_id = ?", assetId);
+      });
+    };
 
     try {
       while (true) {
@@ -1249,14 +1646,16 @@ export class FlowBeamRelayDO extends DurableObject<Env> {
         totalBytes += value.byteLength;
         if (totalBytes > MAX_ASSET_BYTES) {
           await reader.cancel();
-          this.ctx.storage.sql.exec(
-            "DELETE FROM ephemeral_asset_chunks WHERE asset_id = ?",
-            assetId
-          );
+          if (digestWriter) {
+            await digestWriter.abort().catch(() => {});
+          }
+          cleanupAssetChunks();
           return jsonResponse(
             request,
             { ok: false, error: "Asset stream exceeded maximum 50 MB relay cache limit." },
-            413
+            413,
+            undefined,
+            this.env
           );
         }
 
@@ -1270,8 +1669,11 @@ export class FlowBeamRelayDO extends DurableObject<Env> {
 
           if (bufferedBytes === ASSET_CHUNK_BYTES) {
             const sliceBuffer = buffer.buffer.slice(0, ASSET_CHUNK_BYTES);
-            const digest = await sha256BytesHex(buffer);
-            chunkDigests.push(digest);
+            if (digestWriter) {
+              await digestWriter.write(sliceBuffer);
+            } else if (fallbackHasher) {
+              fallbackHasher.update(buffer);
+            }
             this.ctx.storage.sql.exec(
               "INSERT INTO ephemeral_asset_chunks (asset_id, chunk_index, chunk_blob) VALUES (?, ?, ?)",
               assetId,
@@ -1288,8 +1690,11 @@ export class FlowBeamRelayDO extends DurableObject<Env> {
       if (bufferedBytes > 0) {
         const tailView = buffer.subarray(0, bufferedBytes);
         const tailBuffer = buffer.buffer.slice(0, bufferedBytes);
-        const digest = await sha256BytesHex(tailView);
-        chunkDigests.push(digest);
+        if (digestWriter) {
+          await digestWriter.write(tailBuffer);
+        } else if (fallbackHasher) {
+          fallbackHasher.update(tailView);
+        }
         this.ctx.storage.sql.exec(
           "INSERT INTO ephemeral_asset_chunks (asset_id, chunk_index, chunk_blob) VALUES (?, ?, ?)",
           assetId,
@@ -1298,16 +1703,37 @@ export class FlowBeamRelayDO extends DurableObject<Env> {
         );
         chunkIndex += 1;
       }
+
+      if (digestWriter && digestStream) {
+        await digestWriter.close();
+        const fullDigest = await digestStream.digest;
+        computedSha256 = bytesToHex(new Uint8Array(fullDigest));
+      } else if (fallbackHasher) {
+        computedSha256 = fallbackHasher.digestHex();
+      }
+    } catch (error) {
+      if (digestWriter) {
+        await digestWriter.abort().catch(() => {});
+      }
+      cleanupAssetChunks();
+      throw error;
     } finally {
       reader.releaseLock();
     }
 
-    const headerSha256 = request.headers.get("x-flowbeam-sha256")?.trim().toLowerCase() ?? "";
-    const compositeSha256 = /^[a-f0-9]{64}$/.test(headerSha256)
-      ? headerSha256
-      : chunkDigests.length === 1 && chunkDigests[0]
-        ? chunkDigests[0]
-        : await sha256Hex(chunkDigests.join(":"));
+    if (headerSha256.length > 0) {
+      const digestMatches = await verifySecretConstantTime(computedSha256, headerSha256);
+      if (!digestMatches) {
+        cleanupAssetChunks();
+        return jsonResponse(
+          request,
+          { ok: false, error: "Asset SHA-256 checksum mismatch." },
+          422,
+          undefined,
+          this.env
+        );
+      }
+    }
 
     const now = Date.now();
     const expiresAtMs = now + ttlMs;
@@ -1320,24 +1746,35 @@ export class FlowBeamRelayDO extends DurableObject<Env> {
       safeContentType,
       totalBytes,
       chunkIndex,
-      compositeSha256,
+      computedSha256,
       now,
       expiresAtMs
     );
 
     await this.scheduleNextPurgeAlarm(expiresAtMs);
 
-    return jsonResponse(request, {
-      ok: true,
-      assetId,
-      contentType: safeContentType,
-      byteLength: totalBytes,
-      chunkCount: chunkIndex,
-      expiresAt: new Date(expiresAtMs).toISOString(),
-    });
+    return jsonResponse(
+      request,
+      {
+        ok: true,
+        assetId,
+        contentType: safeContentType,
+        byteLength: totalBytes,
+        chunkCount: chunkIndex,
+        sha256: computedSha256,
+        expiresAt: new Date(expiresAtMs).toISOString(),
+      },
+      200,
+      undefined,
+      this.env
+    );
   }
 
   private async handleGetAsset(request: Request, assetId: string): Promise<Response> {
+    if (this.isAuthRateLimited()) {
+      return this.authRateLimitResponse(request);
+    }
+
     const bearer = extractBearerToken(request);
     let authorized = false;
 
@@ -1350,14 +1787,23 @@ export class FlowBeamRelayDO extends DurableObject<Env> {
     }
 
     if (!authorized) {
-      return jsonResponse(request, { ok: false, error: "Unauthorized asset download." }, 401);
+      await this.recordAuthFailure();
+      return jsonResponse(
+        request,
+        { ok: false, error: "Unauthorized asset download." },
+        401,
+        undefined,
+        this.env
+      );
     }
 
     if (!isValidAssetId(assetId)) {
       return jsonResponse(
         request,
         { ok: false, error: "assetId must be a safe alphanumeric identifier." },
-        400
+        400,
+        undefined,
+        this.env
       );
     }
 
@@ -1375,7 +1821,13 @@ export class FlowBeamRelayDO extends DurableObject<Env> {
 
     const meta = rows[0];
     if (!meta) {
-      return jsonResponse(request, { ok: false, error: "Asset not found or expired." }, 404);
+      return jsonResponse(
+        request,
+        { ok: false, error: "Asset not found or expired." },
+        404,
+        undefined,
+        this.env
+      );
     }
 
     const sql = this.ctx.storage.sql;
@@ -1414,7 +1866,7 @@ export class FlowBeamRelayDO extends DurableObject<Env> {
       },
     });
 
-    const headers = buildCorsHeaders(request);
+    const headers = buildCorsHeaders(request, this.env);
     headers.set("Content-Type", meta.content_type);
     headers.set("Content-Length", String(meta.byte_length));
     headers.set("X-FlowBeam-Sha256", meta.sha256_hex);
@@ -1426,9 +1878,14 @@ export class FlowBeamRelayDO extends DurableObject<Env> {
   }
 
   private async handleMcpHttp(request: Request): Promise<Response> {
+    if (this.isAuthRateLimited()) {
+      return this.authRateLimitResponse(request, true);
+    }
+
     const bearer = extractBearerToken(request);
     const session = await this.verifySessionToken(bearer);
     if (!session) {
+      await this.recordAuthFailure();
       return jsonResponse(
         request,
         {
@@ -1439,7 +1896,9 @@ export class FlowBeamRelayDO extends DurableObject<Env> {
             message: "Unauthorized: valid Bearer fbm_sess_ token required.",
           },
         },
-        401
+        401,
+        undefined,
+        this.env
       );
     }
 
@@ -1455,7 +1914,9 @@ export class FlowBeamRelayDO extends DurableObject<Env> {
             message: parsed.error,
           },
         },
-        parsed.status
+        parsed.status,
+        undefined,
+        this.env
       );
     }
 
@@ -1470,7 +1931,26 @@ export class FlowBeamRelayDO extends DurableObject<Env> {
             id: null,
             error: { code: -32600, message: "Invalid empty JSON-RPC batch." },
           },
-          400
+          400,
+          undefined,
+          this.env
+        );
+      }
+
+      if (parsed.data.length > MAX_JSONRPC_BATCH) {
+        return jsonResponse(
+          request,
+          {
+            jsonrpc: "2.0",
+            id: null,
+            error: {
+              code: -32600,
+              message: `JSON-RPC batch size exceeds maximum of ${MAX_JSONRPC_BATCH}.`,
+            },
+          },
+          400,
+          undefined,
+          this.env
         );
       }
 
@@ -1485,24 +1965,36 @@ export class FlowBeamRelayDO extends DurableObject<Env> {
       if (responses.length === 0) {
         return new Response(null, {
           status: 202,
-          headers: buildCorsHeaders(request),
+          headers: buildCorsHeaders(request, this.env),
         });
       }
-      return jsonResponse(request, responses, 200, {
-        "MCP-Protocol-Version": MCP_PROTOCOL_VERSION,
-      });
+      return jsonResponse(
+        request,
+        responses,
+        200,
+        {
+          "MCP-Protocol-Version": MCP_PROTOCOL_VERSION,
+        },
+        this.env
+      );
     }
 
     const singleResponse = await this.dispatchMcpMessage(session, parsed.data, timeoutMs);
     if (singleResponse === null) {
-      const headers = buildCorsHeaders(request);
+      const headers = buildCorsHeaders(request, this.env);
       headers.set("MCP-Protocol-Version", MCP_PROTOCOL_VERSION);
       return new Response(null, { status: 202, headers });
     }
 
-    return jsonResponse(request, singleResponse, 200, {
-      "MCP-Protocol-Version": MCP_PROTOCOL_VERSION,
-    });
+    return jsonResponse(
+      request,
+      singleResponse,
+      200,
+      {
+        "MCP-Protocol-Version": MCP_PROTOCOL_VERSION,
+      },
+      this.env
+    );
   }
 
   private async dispatchMcpMessage(

@@ -26,7 +26,7 @@ function isSupportedRelayRoute(method: string, pathname: string): boolean {
 export default {
   async fetch(request: Request, env: Env, _ctx: ExecutionContext): Promise<Response> {
     if (request.method === "OPTIONS") {
-      return new Response(null, { status: 204, headers: buildCorsHeaders(request) });
+      return new Response(null, { status: 204, headers: buildCorsHeaders(request, env) });
     }
 
     const url = new URL(request.url);
@@ -34,15 +34,21 @@ export default {
 
     try {
       if (request.method === "GET" && pathname === "/health") {
-        return jsonResponse(request, {
-          ok: true,
-          service: RELAY_SERVICE_NAME,
-          version: RELAY_VERSION,
-        });
+        return jsonResponse(
+          request,
+          {
+            ok: true,
+            service: RELAY_SERVICE_NAME,
+            version: RELAY_VERSION,
+          },
+          200,
+          undefined,
+          env
+        );
       }
 
       if (!isSupportedRelayRoute(request.method, pathname)) {
-        return jsonResponse(request, { ok: false, error: "Not found." }, 404);
+        return jsonResponse(request, { ok: false, error: "Not found." }, 404, undefined, env);
       }
 
       const shardName = resolveRelayShardName(request, url);
@@ -59,7 +65,13 @@ export default {
           error: message,
         })
       );
-      return jsonResponse(request, { ok: false, error: "Internal relay error." }, 500);
+      return jsonResponse(
+        request,
+        { ok: false, error: "Internal relay error." },
+        500,
+        undefined,
+        env
+      );
     }
   },
 } satisfies ExportedHandler<Env>;
