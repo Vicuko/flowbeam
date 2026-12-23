@@ -17,6 +17,7 @@ import {
   DEFAULT_SESSION_TTL_SEC,
   MAX_BURST_10M,
   MAX_CONSECUTIVE_403_STRIKES,
+  MAX_SESSION_TTL_SEC,
   computeHumanJitterMs,
   sanitizeAccountTelemetry,
   validateAgentIntent,
@@ -31,6 +32,7 @@ const POPUP_MESSAGE_TYPES = new Set([
   'SAVE_POPUP_CONFIG',
   'SET_AUTONOMY_MODE',
   'MINT_SESSION_TOKEN',
+  'REVOKE_SESSION_TOKENS',
   'RESOLVE_CHECKPOINT',
   'RESET_CIRCUIT_BREAKER',
 ]);
@@ -382,9 +384,11 @@ async function buildMergedTelemetry(rawTabStatus = null) {
   const effectiveTabState = circuitTripped ? 'circuit_open' : liveTab.tabState || 'offline';
 
   const sessionMeta = sessionObj.activeSessionMeta || {};
-  const remainingTtl = sessionMeta.expiresAt
-    ? Math.max(0, Math.floor((Date.parse(sessionMeta.expiresAt) - Date.now()) / 1_000))
-    : 0;
+  const isUnexpiringSession = Boolean(sessionMeta.unexpiring || sessionMeta.ttlSec === 0);
+  const remainingTtl =
+    !isUnexpiringSession && sessionMeta.expiresAt
+      ? Math.max(0, Math.floor((Date.parse(sessionMeta.expiresAt) - Date.now()) / 1_000))
+      : 0;
 
   const hasValidPrevCredits =
     prev.flowCredits &&
@@ -414,6 +418,7 @@ async function buildMergedTelemetry(rawTabStatus = null) {
       spent: sessionMeta.spent || 0,
       limit: sessionMeta.maxSessionCredits || config.defaultSessionMaxCredits,
       ttlSec: remainingTtl,
+      ...(isUnexpiringSession && sessionMeta.tokenPreview ? { unexpiring: true } : {}),
     },
     dailyBudget: {
       spent: ledger.spent,
@@ -914,7 +919,14 @@ async function mintScopedSessionToken(options = {}) {
   }
 
   const telemetry = await buildMergedTelemetry();
-  const ttlSec = Number.isInteger(options.ttlSec) ? options.ttlSec : DEFAULT_SESSION_TTL_SEC;
+  const requestedTtl = options.ttlSec;
+  const ttlSec =
+    requestedTtl === 0 || requestedTtl === null
+      ? 0
+      : Number.isInteger(requestedTtl) && requestedTtl >= 1 && requestedTtl <= MAX_SESSION_TTL_SEC
+        ? requestedTtl
+        : DEFAULT_SESSION_TTL_SEC;
+  const isUnexpiring = ttlSec === 0;
   const maxSessionCredits = Number.isInteger(options.maxSessionCredits)
     ? options.maxSessionCredits
     : config.defaultSessionMaxCredits;
@@ -951,7 +963,10 @@ async function mintScopedSessionToken(options = {}) {
     maxSessionCredits,
     spent: 0,
     ttlSec,
-    expiresAt: data.expiresAt || new Date(Date.now() + ttlSec * 1_000).toISOString(),
+    unexpiring: isUnexpiring || Boolean(data.unexpiring),
+    expiresAt: isUnexpiring
+      ? null
+      : data.expiresAt || new Date(Date.now() + ttlSec * 1_000).toISOString(),
     mintedAt: new Date().toISOString(),
   };
   await chrome.storage.session.set({ activeSessionMeta });
@@ -961,9 +976,37 @@ async function mintScopedSessionToken(options = {}) {
     ok: true,
     token: data.token,
     expiresAt: activeSessionMeta.expiresAt,
+    unexpiring: activeSessionMeta.unexpiring,
     maxSessionCredits,
     ttlSec,
   };
+}
+
+async function revokeScopedSessionTokens() {
+  const config = await getConfig();
+  const endpoints = normalizeRelayEndpoints(config.relayUrl);
+  if (!endpoints || !config.adminSecret) {
+    await chrome.storage.session.remove('activeSessionMeta');
+    return { ok: false, error: 'Relay URL or Admin Pairing Secret is not configured.' };
+  }
+
+  const resp = await fetch(`${endpoints.httpBase}/v1/sessions`, {
+    method: 'DELETE',
+    headers: {
+      Authorization: `Bearer ${config.adminSecret}`,
+    },
+  });
+
+  await chrome.storage.session.remove('activeSessionMeta');
+  await refreshAndPublishTelemetry();
+
+  if (!resp.ok) {
+    return {
+      ok: false,
+      error: `Relay DELETE /v1/sessions returned HTTP ${resp.status}.`,
+    };
+  }
+  return { ok: true, revoked: true };
 }
 
 // ============================================================================
@@ -1169,9 +1212,15 @@ if (typeof chrome !== 'undefined' && chrome.runtime) {
           if (type === 'MINT_SESSION_TOKEN') {
             const minted = await mintScopedSessionToken({
               maxSessionCredits: message.maxSessionCredits,
-              ttlSec: DEFAULT_SESSION_TTL_SEC,
+              ttlSec: message.ttlSec,
             });
             sendResponse(minted);
+            return;
+          }
+
+          if (type === 'REVOKE_SESSION_TOKENS') {
+            const revoked = await revokeScopedSessionTokens();
+            sendResponse(revoked);
             return;
           }
 

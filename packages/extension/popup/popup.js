@@ -171,9 +171,15 @@ const els = {
   modeAutoBtn: document.getElementById('mode-auto-btn'),
   sessionTtlBadge: document.getElementById('session-ttl-badge'),
   mintTokenForm: document.getElementById('mint-token-form'),
+  sessionTtlPreset: document.getElementById('session-ttl-preset'),
+  customTtlField: document.getElementById('custom-ttl-field'),
+  customTtlValue: document.getElementById('custom-ttl-value'),
+  customTtlUnit: document.getElementById('custom-ttl-unit'),
+  customTtlError: document.getElementById('custom-ttl-error'),
   sessionCapInput: document.getElementById('session-cap-input'),
   mintTokenBtn: document.getElementById('mint-token-btn'),
   copyTokenBtn: document.getElementById('copy-token-btn'),
+  revokeTokenBtn: document.getElementById('revoke-token-btn'),
   mintFeedback: document.getElementById('mint-feedback'),
   relayConfigForm: document.getElementById('relay-config-form'),
   relayUrlInput: document.getElementById('relay-url-input'),
@@ -184,6 +190,96 @@ const els = {
 
 let lastMintedRawToken = '';
 let telemetryFeedbackTimer = null;
+
+const MAX_CUSTOM_TTL_SEC = 31_536_000; // 365 days
+const CUSTOM_UNIT_LIMITS = Object.freeze({
+  minutes: { multiplierSec: 60, max: 525_600, label: 'minutes (1–525600)' },
+  hours: { multiplierSec: 3_600, max: 8_760, label: 'hours (1–8760)' },
+  days: { multiplierSec: 86_400, max: 365, label: 'days (1–365)' },
+});
+
+const PRESET_BUTTON_LABELS = Object.freeze({
+  '3600': 'Mint 1h Agent Token',
+  '14400': 'Mint 4h Agent Token',
+  '43200': 'Mint 12h Agent Token',
+  '0': 'Mint No-Expiry Token',
+  custom: 'Mint Custom Token',
+});
+
+function formatDurationShort(ttlSec, unexpiring = false) {
+  if (unexpiring || ttlSec === 0) return 'no expiry';
+  if (ttlSec % 86_400 === 0) return `${ttlSec / 86_400}d TTL`;
+  if (ttlSec % 3_600 === 0) return `${ttlSec / 3_600}h TTL`;
+  if (ttlSec >= 3_600) {
+    const h = Math.floor(ttlSec / 3_600);
+    const m = Math.round((ttlSec % 3_600) / 60);
+    return m > 0 ? `${h}h ${m}m TTL` : `${h}h TTL`;
+  }
+  return `${Math.max(1, Math.round(ttlSec / 60))}m TTL`;
+}
+
+function formatRemainingWindow(expiresAtIso) {
+  const msLeft = Date.parse(expiresAtIso) - Date.now();
+  if (!Number.isFinite(msLeft) || msLeft <= 0) return null;
+  const totalMins = Math.max(1, Math.round(msLeft / 60_000));
+  if (totalMins >= 1_440) {
+    const d = Math.floor(totalMins / 1_440);
+    const h = Math.floor((totalMins % 1_440) / 60);
+    return h > 0 ? `${d}d ${h}h left` : `${d}d left`;
+  }
+  if (totalMins >= 60) {
+    const h = Math.floor(totalMins / 60);
+    const m = totalMins % 60;
+    return m > 0 ? `${h}h ${m}m left` : `${h}h left`;
+  }
+  return `${totalMins}m left`;
+}
+
+function syncCustomDurationControls() {
+  if (!els.sessionTtlPreset) return;
+  const preset = els.sessionTtlPreset.value;
+  const isCustom = preset === 'custom';
+
+  if (els.customTtlField && els.customTtlValue && els.customTtlUnit) {
+    els.customTtlField.hidden = !isCustom;
+    els.customTtlValue.disabled = !isCustom;
+    els.customTtlValue.required = isCustom;
+    els.customTtlUnit.disabled = !isCustom;
+
+    const unitCfg = CUSTOM_UNIT_LIMITS[els.customTtlUnit.value] || CUSTOM_UNIT_LIMITS.hours;
+    els.customTtlValue.max = String(unitCfg.max);
+    if (els.customTtlError) {
+      els.customTtlError.replaceChildren();
+      const icon = document.createElement('span');
+      icon.setAttribute('role', 'img');
+      icon.setAttribute('aria-label', 'Error');
+      icon.textContent = '!';
+      els.customTtlError.append(icon, ` Enter whole ${unitCfg.label}.`);
+    }
+    if (!isCustom) {
+      els.customTtlValue.setCustomValidity('');
+      syncAria(els.customTtlValue, false);
+    }
+  }
+
+  if (els.mintTokenBtn && !els.mintTokenBtn.disabled) {
+    els.mintTokenBtn.textContent = PRESET_BUTTON_LABELS[preset] || 'Mint Agent Token';
+  }
+}
+
+function resolveSelectedTtlSec() {
+  const preset = els.sessionTtlPreset?.value || '14400';
+  if (preset !== 'custom') {
+    const parsed = Number.parseInt(preset, 10);
+    return Number.isInteger(parsed) && parsed >= 0 ? parsed : 14_400;
+  }
+  const unitCfg = CUSTOM_UNIT_LIMITS[els.customTtlUnit?.value] || CUSTOM_UNIT_LIMITS.hours;
+  const rawVal = Number.parseInt(els.customTtlValue?.value || '', 10);
+  if (!Number.isInteger(rawVal) || rawVal < 1 || rawVal > unitCfg.max) {
+    return null;
+  }
+  return Math.min(MAX_CUSTOM_TTL_SEC, rawVal * unitCfg.multiplierSec);
+}
 
 const TAB_STATE_LABELS = Object.freeze({
   connected: 'Flow Connected',
@@ -301,17 +397,24 @@ function renderPopupState(state) {
   renderAutonomyMode(config?.autonomyMode || 'checkpoint');
   renderCheckpoints(checkpointQueue);
 
-  if (activeSessionMeta && activeSessionMeta.expiresAt) {
-    const minsLeft = Math.max(
-      0,
-      Math.round((Date.parse(activeSessionMeta.expiresAt) - Date.now()) / 60_000)
-    );
-    els.sessionTtlBadge.textContent =
-      minsLeft > 0
-        ? `${activeSessionMeta.tokenPreview} · ${minsLeft}m left`
-        : 'Session expired';
+  let hasLiveToken = false;
+  if (activeSessionMeta && (activeSessionMeta.unexpiring || activeSessionMeta.ttlSec === 0)) {
+    hasLiveToken = true;
+    els.sessionTtlBadge.textContent = `${activeSessionMeta.tokenPreview} · No expiry`;
+  } else if (activeSessionMeta && activeSessionMeta.expiresAt) {
+    const remainingText = formatRemainingWindow(activeSessionMeta.expiresAt);
+    if (remainingText) {
+      hasLiveToken = true;
+      els.sessionTtlBadge.textContent = `${activeSessionMeta.tokenPreview} · ${remainingText}`;
+    } else {
+      els.sessionTtlBadge.textContent = 'Session expired';
+    }
   } else {
     els.sessionTtlBadge.textContent = 'No active token';
+  }
+
+  if (els.revokeTokenBtn) {
+    els.revokeTokenBtn.hidden = !hasLiveToken;
   }
 
   if (config) {
@@ -325,7 +428,9 @@ function renderPopupState(state) {
       els.adminSecretInput.required = true;
     }
     els.dailyLimitInput.value = String(config.dailyCreditLimit ?? 500);
-    els.sessionCapInput.value = String(config.defaultSessionMaxCredits ?? 150);
+    if (!els.sessionCapInput.matches(':focus')) {
+      els.sessionCapInput.value = String(config.defaultSessionMaxCredits ?? 150);
+    }
   }
 }
 
@@ -418,6 +523,12 @@ els.relayConfigForm.addEventListener('submit', async (event) => {
   await loadState();
 });
 
+els.sessionTtlPreset?.addEventListener('change', syncCustomDurationControls);
+els.customTtlUnit?.addEventListener('change', () => {
+  syncCustomDurationControls();
+  if (els.customTtlValue) syncAria(els.customTtlValue, true);
+});
+
 els.mintTokenForm.addEventListener('submit', async (event) => {
   event.preventDefault();
   if (!els.mintTokenForm.checkValidity()) {
@@ -426,15 +537,22 @@ els.mintTokenForm.addEventListener('submit', async (event) => {
     return;
   }
 
+  const ttlSec = resolveSelectedTtlSec();
+  if (ttlSec === null) {
+    els.customTtlValue?.focus();
+    return;
+  }
+
   els.mintTokenBtn.disabled = true;
   els.mintFeedback.hidden = false;
-  els.mintFeedback.textContent = 'Minting 4h scoped token...';
+  els.mintFeedback.textContent = `Minting scoped token (${formatDurationShort(ttlSec, ttlSec === 0)})...`;
 
   try {
     const maxSessionCredits = Number.parseInt(els.sessionCapInput.value, 10);
     const res = await chrome.runtime.sendMessage({
       type: 'MINT_SESSION_TOKEN',
       maxSessionCredits,
+      ttlSec,
     });
 
     if (!res || !res.ok) {
@@ -454,12 +572,14 @@ els.mintTokenForm.addEventListener('submit', async (event) => {
       copied = false;
     }
 
+    const ttlLabel = formatDurationShort(res.ttlSec, Boolean(res.unexpiring || res.ttlSec === 0));
     els.mintFeedback.textContent = copied
-      ? `Copied to clipboard: ${res.token.slice(0, 14)}... (${res.maxSessionCredits} cr cap, 4h TTL)`
+      ? `Copied to clipboard: ${res.token.slice(0, 14)}... (${res.maxSessionCredits} cr cap, ${ttlLabel})`
       : `Token: ${res.token}`;
     await loadState();
   } finally {
     els.mintTokenBtn.disabled = false;
+    syncCustomDurationControls();
   }
 });
 
@@ -472,4 +592,23 @@ els.copyTokenBtn.addEventListener('click', async () => {
   }, 1_800);
 });
 
+els.revokeTokenBtn?.addEventListener('click', async () => {
+  els.revokeTokenBtn.disabled = true;
+  els.revokeTokenBtn.textContent = 'Revoking…';
+  try {
+    const res = await chrome.runtime.sendMessage({ type: 'REVOKE_SESSION_TOKENS' });
+    lastMintedRawToken = '';
+    els.copyTokenBtn.hidden = true;
+    els.mintFeedback.hidden = false;
+    els.mintFeedback.textContent = res?.ok
+      ? 'Active session tokens revoked on relay.'
+      : res?.error || 'Failed to revoke session tokens.';
+    await loadState();
+  } finally {
+    els.revokeTokenBtn.disabled = false;
+    els.revokeTokenBtn.textContent = 'Revoke';
+  }
+});
+
+syncCustomDurationControls();
 loadState();

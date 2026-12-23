@@ -49,7 +49,7 @@ export const ASSET_ID_PATTERN = /^[A-Za-z0-9_-]{3,80}$/;
 export const MAX_BURST_10M = 5;
 export const MAX_CONSECUTIVE_403_STRIKES = 2;
 export const MAX_PROMPT_LENGTH = 4_000;
-export const MAX_SESSION_TTL_SEC = 86_400;
+export const MAX_SESSION_TTL_SEC = 31_536_000;
 export const DEFAULT_SESSION_TTL_SEC = 14_400;
 export const DEFAULT_MAX_SESSION_CREDITS = 200;
 export const PAID_4K_EXPORT_CREDITS = 50;
@@ -79,6 +79,7 @@ export interface AccountTelemetry {
     spent: number;
     limit: number;
     ttlSec: number;
+    unexpiring?: boolean;
   };
   dailyBudget: {
     spent: number;
@@ -447,6 +448,7 @@ export function sanitizeAccountTelemetry(rawInput: unknown = {}): AccountTelemet
       spent: toSafeNonNegativeInt(sessionBudgetRaw.spent, 0) ?? 0,
       limit: toSafeNonNegativeInt(sessionBudgetRaw.limit, 0) ?? 0,
       ttlSec: toSafeNonNegativeInt(sessionBudgetRaw.ttlSec, 0) ?? 0,
+      ...(sessionBudgetRaw.unexpiring === true ? { unexpiring: true } : {}),
     },
     dailyBudget: {
       spent: toSafeNonNegativeInt(dailyBudgetRaw.spent, 0) ?? 0,

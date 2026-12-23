@@ -32,6 +32,7 @@ export const MAX_BURST_10M = 5;
 export const MAX_CONSECUTIVE_403_STRIKES = 2;
 export const MAX_PROMPT_LENGTH = 4_000;
 export const DEFAULT_SESSION_TTL_SEC = 14_400; // 4h default
+export const MAX_SESSION_TTL_SEC = 31_536_000; // 365d max custom TTL (0 = unexpiring)
 
 /**
  * Strips any raw email/PII before telemetry leaves Chrome.
@@ -87,6 +88,7 @@ export function sanitizeAccountTelemetry(raw = {}) {
       spent: toSafeInt(raw.sessionBudget?.spent, 0),
       limit: toSafeInt(raw.sessionBudget?.limit, 0),
       ttlSec: toSafeInt(raw.sessionBudget?.ttlSec, 0),
+      ...(raw.sessionBudget?.unexpiring === true ? { unexpiring: true } : {}),
     },
     dailyBudget: {
       spent: toSafeInt(raw.dailyBudget?.spent, 0),

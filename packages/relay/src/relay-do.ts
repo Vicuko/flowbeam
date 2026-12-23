@@ -269,7 +269,7 @@ export function buildCorsHeaders(request: Request, env?: Env): Headers {
   const origin = request.headers.get("Origin");
   if (origin && isAllowedExtensionOrigin(origin, env)) {
     headers.set("Access-Control-Allow-Origin", origin);
-    headers.set("Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS");
+    headers.set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
     headers.set(
       "Access-Control-Allow-Headers",
       "Authorization, Content-Type, X-FlowBeam-Admin-Secret, X-FlowBeam-Account-Alias, X-FlowBeam-Sha256, X-FlowBeam-Timeout-Ms, MCP-Protocol-Version"
@@ -529,6 +529,10 @@ export class FlowBeamRelayDO extends DurableObject<Env> {
         return await this.handleMintSession(request);
       }
 
+      if (request.method === "DELETE" && pathname === "/v1/sessions") {
+        return await this.handleRevokeSessions(request);
+      }
+
       if (request.method === "GET" && pathname === "/v1/ws") {
         return await this.handleWebSocketUpgrade(request);
       }
@@ -724,7 +728,11 @@ export class FlowBeamRelayDO extends DurableObject<Env> {
     if (!row) return null;
 
     const hashMatches = await verifySecretConstantTime(row.token_hash, tokenHash);
-    if (!hashMatches || row.revoked !== 0 || row.expires_at_ms <= Date.now()) {
+    if (
+      !hashMatches ||
+      row.revoked !== 0 ||
+      (row.expires_at_ms > 0 && row.expires_at_ms <= Date.now())
+    ) {
       return null;
     }
     return row;
@@ -811,7 +819,11 @@ export class FlowBeamRelayDO extends DurableObject<Env> {
       ? {
           spent: session.spent_credits,
           limit: session.max_credits,
-          ttlSec: Math.max(0, Math.floor((session.expires_at_ms - now) / 1000)),
+          ttlSec:
+            session.expires_at_ms === 0
+              ? 0
+              : Math.max(0, Math.floor((session.expires_at_ms - now) / 1000)),
+          ...(session.expires_at_ms === 0 ? { unexpiring: true } : {}),
         }
       : {
           spent: 0,
@@ -858,7 +870,7 @@ export class FlowBeamRelayDO extends DurableObject<Env> {
       this.ctx.storage.sql.exec("DELETE FROM ephemeral_assets WHERE expires_at_ms <= ?", now);
       this.ctx.storage.sql.exec("DELETE FROM pending_jobs WHERE expires_at_ms <= ?", now);
       this.ctx.storage.sql.exec(
-        "DELETE FROM sessions WHERE expires_at_ms <= ? OR revoked != 0",
+        "DELETE FROM sessions WHERE (expires_at_ms > 0 AND expires_at_ms <= ?) OR revoked != 0",
         now
       );
       this.ctx.storage.sql.exec("DELETE FROM ws_nonces WHERE expires_at_ms <= ?", now);
@@ -872,7 +884,7 @@ export class FlowBeamRelayDO extends DurableObject<Env> {
            UNION ALL
            SELECT MIN(expires_at_ms) AS next_exp FROM pending_jobs
            UNION ALL
-           SELECT MIN(expires_at_ms) AS next_exp FROM sessions
+           SELECT MIN(expires_at_ms) AS next_exp FROM sessions WHERE expires_at_ms > 0
            UNION ALL
            SELECT MIN(expires_at_ms) AS next_exp FROM ws_nonces
            UNION ALL
@@ -923,11 +935,19 @@ export class FlowBeamRelayDO extends DurableObject<Env> {
     }
 
     const body = parsed.data;
-    const ttlSec = body.ttlSec === undefined ? DEFAULT_SESSION_TTL_SEC : Number(body.ttlSec);
-    if (!Number.isInteger(ttlSec) || ttlSec < 1 || ttlSec > MAX_SESSION_TTL_SEC) {
+    const isUnexpiring = body.ttlSec === 0 || body.ttlSec === null;
+    const ttlSec = isUnexpiring
+      ? 0
+      : body.ttlSec === undefined
+        ? DEFAULT_SESSION_TTL_SEC
+        : Number(body.ttlSec);
+    if (!isUnexpiring && (!Number.isInteger(ttlSec) || ttlSec < 1 || ttlSec > MAX_SESSION_TTL_SEC)) {
       return jsonResponse(
         request,
-        { ok: false, error: `ttlSec must be an integer between 1 and ${MAX_SESSION_TTL_SEC}.` },
+        {
+          ok: false,
+          error: `ttlSec must be 0 (unexpiring) or an integer between 1 and ${MAX_SESSION_TTL_SEC}.`,
+        },
         400,
         undefined,
         this.env
@@ -962,7 +982,7 @@ export class FlowBeamRelayDO extends DurableObject<Env> {
     const rawToken = generateSecureToken("fbm_sess", 24);
     const tokenHash = await sha256Hex(rawToken);
     const now = Date.now();
-    const expiresAtMs = now + ttlSec * 1000;
+    const expiresAtMs = isUnexpiring ? 0 : now + ttlSec * 1000;
 
     this.ctx.storage.sql.exec(
       `INSERT INTO sessions (
@@ -975,15 +995,18 @@ export class FlowBeamRelayDO extends DurableObject<Env> {
       expiresAtMs
     );
 
-    await this.scheduleNextPurgeAlarm(expiresAtMs);
+    if (!isUnexpiring) {
+      await this.scheduleNextPurgeAlarm(expiresAtMs);
+    }
 
     return jsonResponse(
       request,
       {
         ok: true,
         token: rawToken,
-        expiresAt: new Date(expiresAtMs).toISOString(),
+        expiresAt: isUnexpiring ? null : new Date(expiresAtMs).toISOString(),
         ttlSec,
+        unexpiring: isUnexpiring,
         maxSessionCredits,
         accountAlias: sanitizedAlias,
       },
@@ -991,6 +1014,35 @@ export class FlowBeamRelayDO extends DurableObject<Env> {
       undefined,
       this.env
     );
+  }
+
+  private async handleRevokeSessions(request: Request): Promise<Response> {
+    if (!this.isAdminConfigured()) {
+      return jsonResponse(
+        request,
+        { ok: false, error: "Relay ADMIN_PAIRING_SECRET is not configured." },
+        503,
+        undefined,
+        this.env
+      );
+    }
+
+    if (this.isAuthRateLimited()) {
+      return this.authRateLimitResponse(request);
+    }
+
+    const { authorized } = await this.verifyAdmin(request, false);
+    if (!authorized) {
+      await this.recordAuthFailure();
+      return jsonResponse(request, { ok: false, error: "Unauthorized." }, 401, undefined, this.env);
+    }
+
+    this.ctx.storage.transactionSync(() => {
+      this.ctx.storage.sql.exec("DELETE FROM pending_jobs");
+      this.ctx.storage.sql.exec("DELETE FROM sessions");
+    });
+
+    return jsonResponse(request, { ok: true, revoked: true }, 200, undefined, this.env);
   }
 
   private async handleWebSocketUpgrade(request: Request): Promise<Response> {
@@ -1290,7 +1342,11 @@ export class FlowBeamRelayDO extends DurableObject<Env> {
 
     const reserve = this.ctx.storage.transactionSync((): ReserveOutcome => {
       const currentSession = this.getSessionByHash(session.token_hash);
-      if (!currentSession || currentSession.revoked !== 0 || currentSession.expires_at_ms <= now) {
+      if (
+        !currentSession ||
+        currentSession.revoked !== 0 ||
+        (currentSession.expires_at_ms > 0 && currentSession.expires_at_ms <= now)
+      ) {
         return { ok: false, kind: "expired", session: currentSession };
       }
 

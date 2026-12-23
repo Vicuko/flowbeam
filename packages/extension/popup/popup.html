@@ -99,17 +99,67 @@
         </p>
       </section>
 
-      <!-- 1-Click Scoped 4h Agent Token Minting -->
+      <!-- Scoped Agent Session Minting (1h / 4h / 12h / Undefined / Custom) -->
       <section class="card" aria-labelledby="mint-heading">
         <div class="card-header">
-          <h2 id="mint-heading" class="card-title">Scoped Agent Session (4h TTL)</h2>
+          <h2 id="mint-heading" class="card-title">Scoped Agent Session</h2>
           <span id="session-ttl-badge" class="micro-badge">No active token</span>
         </div>
 
         <form id="mint-token-form" class="stack-form">
           <div class="field">
+            <label for="session-ttl-preset">Token Duration</label>
+            <span id="session-ttl-hint" class="hint">Preset lifetime, undefined (until revoked), or custom window.</span>
+            <select
+              id="session-ttl-preset"
+              name="ttlPreset"
+              aria-invalid="false"
+              aria-describedby="session-ttl-hint"
+            >
+              <option value="3600">Short-term operation (1 hour)</option>
+              <option value="14400" selected>Mid-term operation (4 hours)</option>
+              <option value="43200">Long-term operation (12 hours)</option>
+              <option value="0">Undefined (until revoked)</option>
+              <option value="custom">Custom duration…</option>
+            </select>
+          </div>
+
+          <div id="custom-ttl-field" class="field" hidden>
+            <label for="custom-ttl-value">Custom Duration</label>
+            <span id="custom-ttl-hint" class="hint">Whole number between 1 minute and 365 days.</span>
+            <div class="inline-control-row">
+              <input
+                type="number"
+                id="custom-ttl-value"
+                name="customTtlValue"
+                min="1"
+                max="8760"
+                step="1"
+                value="24"
+                disabled
+                aria-invalid="false"
+                aria-describedby="custom-ttl-hint"
+                data-error="custom-ttl-error"
+              >
+              <select
+                id="custom-ttl-unit"
+                name="customTtlUnit"
+                aria-label="Custom duration unit"
+                disabled
+              >
+                <option value="minutes">Minutes</option>
+                <option value="hours" selected>Hours</option>
+                <option value="days">Days</option>
+              </select>
+            </div>
+            <div id="custom-ttl-error" class="error-msg">
+              <span role="img" aria-label="Error">!</span> Enter a whole duration up to 365 days.
+            </div>
+          </div>
+
+          <div class="field">
             <label for="session-cap-input">Session Credit Allowance</label>
-            <span id="session-cap-hint" class="hint">Max Flow credits this 4-hour token can spend (1–5000).</span>
+            <span id="session-cap-hint" class="hint">Max Flow credits this session token can spend (1–5000).</span>
             <input
               type="number"
               id="session-cap-input"
@@ -134,6 +184,9 @@
             </button>
             <button type="button" id="copy-token-btn" class="btn btn-secondary" hidden>
               Copy Token
+            </button>
+            <button type="button" id="revoke-token-btn" class="btn btn-secondary" hidden>
+              Revoke
             </button>
           </div>
         </form>

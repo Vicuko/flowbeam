@@ -185,9 +185,16 @@ describe('FlowBeam Shared Zero-Trust Protocol (src/protocol.mjs)', () => {
         accountAlias: 'ACCT-PLS',
         planTier: 'plus',
         flowCredits: { remaining: 250, monthlyAllowance: null },
+        sessionBudget: { spent: 10, limit: 200, ttlSec: 0, unexpiring: true },
       });
       assert.equal(plusSnapshot.planTier, 'PLUS');
       assert.equal(Object.hasOwn(plusSnapshot.flowCredits, 'aiCredits'), false);
+      assert.deepEqual(plusSnapshot.sessionBudget, {
+        spent: 10,
+        limit: 200,
+        ttlSec: 0,
+        unexpiring: true,
+      });
     });
   });
 
