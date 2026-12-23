@@ -25,6 +25,13 @@
     '4k_upscaled_paid': ['4k', '4k upscaled'],
   });
 
+  let lastOverlayQuotedCredits = null;
+  let lastDiscoveredModels = {};
+
+  function sleepMs(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
   function isAllowedFlowMediaUrl(parsedUrl, pageOrigin = globalThis.location.origin) {
     if (!(parsedUrl instanceof URL)) {
       return false;
@@ -36,6 +43,9 @@
       const host = parsedUrl.hostname.toLowerCase();
       return (
         host === 'flow.google.com' ||
+        host === 'labs.google' ||
+        host === 'flow-content.google' ||
+        host.endsWith('.flow-content.google') ||
         host.endsWith('.googleusercontent.com') ||
         host.endsWith('.googleapis.com') ||
         host.endsWith('.ggpht.com') ||
@@ -43,6 +53,41 @@
       );
     }
     return false;
+  }
+
+  function isElementVisibleInViewport(el, minWidth = 1, minHeight = 1) {
+    if (!el || !(el instanceof Element)) {
+      return false;
+    }
+    let cur = el;
+    while (cur && cur instanceof Element) {
+      if (cur.hasAttribute('hidden') || cur.getAttribute('aria-hidden') === 'true') {
+        return false;
+      }
+      if (typeof globalThis.getComputedStyle === 'function') {
+        const style = globalThis.getComputedStyle(cur);
+        if (
+          style.display === 'none' ||
+          style.visibility === 'hidden' ||
+          style.visibility === 'collapse' ||
+          Number.parseFloat(style.opacity || '1') <= 0.05
+        ) {
+          return false;
+        }
+      }
+      cur = cur.parentElement;
+    }
+
+    if (typeof el.getBoundingClientRect !== 'function') {
+      return true;
+    }
+    const rect = el.getBoundingClientRect();
+    if (rect.width < minWidth || rect.height < minHeight) {
+      return false;
+    }
+    const vw = Number(globalThis.innerWidth) || 1920;
+    const vh = Number(globalThis.innerHeight) || 1080;
+    return rect.bottom > 0 && rect.right > 0 && rect.top < vh && rect.left < vw;
   }
 
   function nextAnimationFrame() {
@@ -93,21 +138,49 @@
     return Number.isFinite(n) && n >= 0 ? n : null;
   }
 
+  /**
+   * Detects ONLY active, visible human-verification challenges (e.g., an open reCAPTCHA
+   * challenge bframe modal >= 180x180 in the viewport), ignoring passive background
+   * reCAPTCHA Enterprise v3 anchor badges (`.grecaptcha-badge` / `anchor` / hidden preloaded `bframe`)
+   * that Google Flow embeds continuously on normal sessions.
+   */
   function detectChallengeInDom() {
-    const challengeSelectors = [
-      'iframe[src*="recaptcha" i]',
-      'iframe[title*="recaptcha" i]',
-      'iframe[src*="hcaptcha" i]',
-      'iframe[src*="turnstile" i]',
-      '[data-flow-captcha="true"]',
-      '#captcha-form',
-    ];
-    for (const sel of challengeSelectors) {
-      const node = document.querySelector(sel);
-      if (node) return true;
+    const explicitHooks = document.querySelectorAll('[data-flow-captcha="true"], #captcha-form');
+    for (const hook of explicitHooks) {
+      if (!hook.hasAttribute('hidden') && hook.getAttribute('aria-hidden') !== 'true') {
+        if (typeof hook.getBoundingClientRect !== 'function') {
+          return true;
+        }
+        const style = typeof globalThis.getComputedStyle === 'function' ? globalThis.getComputedStyle(hook) : null;
+        if (!style || (style.display !== 'none' && style.visibility !== 'hidden')) {
+          return true;
+        }
+      }
     }
+
+    const activeChallengeFrameSelectors = [
+      'iframe[src*="recaptcha" i][src*="bframe" i]',
+      'iframe[title*="recaptcha challenge" i]',
+      'iframe[src*="hcaptcha" i][src*="challenge" i]',
+      'iframe[src*="challenges.cloudflare.com" i]',
+    ];
+    for (const sel of activeChallengeFrameSelectors) {
+      const frames = document.querySelectorAll(sel);
+      for (const frame of frames) {
+        if (frame.closest('.grecaptcha-badge')) {
+          continue;
+        }
+        if (isElementVisibleInViewport(frame, 180, 180)) {
+          return true;
+        }
+      }
+    }
+
     const alertNodes = document.querySelectorAll('[role="alert"], [role="dialog"]');
     for (const node of alertNodes) {
+      if (!isElementVisibleInViewport(node, 80, 32)) {
+        continue;
+      }
       const txt = (node.textContent || '').toLowerCase();
       if (
         txt.includes('verify you are human') ||
@@ -126,7 +199,7 @@
     }
     const hasWorkspace = Boolean(
       document.querySelector(
-        'textarea, [contenteditable="true"], [data-flow-composer], [data-testid*="prompt" i], main [role="textbox"]'
+        '.settings-trigger-button, [contenteditable="true"], textarea, [data-flow-composer], [data-testid*="prompt" i], main [role="textbox"], a[href*="/project/"]'
       )
     );
     if (hasWorkspace) {
@@ -143,7 +216,7 @@
   }
 
   function detectHttp403Banner() {
-    const alerts = document.querySelectorAll('[role="alert"], [data-flow-error], .error-toast, .snackbar');
+    const alerts = document.querySelectorAll('[role="alert"], [data-flow-error], .error-toast, .snackbar, mat-snack-bar-container');
     for (const el of alerts) {
       const txt = (el.textContent || '').toLowerCase();
       if (
@@ -161,13 +234,14 @@
   function extractAccountAndTier() {
     let accountAlias = 'FLOW-USER';
     const profileNode = document.querySelector(
-      '[data-flow-account-alias], [aria-label*="Google Account" i], header [aria-label*="@" i], [data-account-label]'
+      '[data-flow-account-alias], [aria-label*="Google Account" i], a[href*="SignOutOptions" i], [aria-label*="@" i], img[alt*="@" i], [data-account-label]'
     );
     if (profileNode) {
       const raw =
         profileNode.getAttribute('data-flow-account-alias') ||
         profileNode.getAttribute('data-account-label') ||
         profileNode.getAttribute('aria-label') ||
+        profileNode.getAttribute('alt') ||
         profileNode.textContent ||
         '';
       const emailMatch = raw.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/);
@@ -179,7 +253,14 @@
     if (tierAttr && ['ULTRA', 'PRO', 'FREE'].includes(tierAttr.toUpperCase())) {
       planTier = tierAttr.toUpperCase();
     } else {
-      const headerText = (document.querySelector('header, nav, [data-flow-header]')?.textContent || '').toUpperCase();
+      const chromeNodes = document.querySelectorAll(
+        'header, nav, [data-flow-header], [aria-label*="Google Account" i], [aria-label*="AI Ultra" i], [aria-label*="AI Pro" i]'
+      );
+      let combinedHeader = '';
+      for (const node of chromeNodes) {
+        combinedHeader += ` ${node.getAttribute('aria-label') || ''} ${node.textContent || ''}`;
+      }
+      const headerText = combinedHeader.toUpperCase();
       if (headerText.includes('ULTRA')) planTier = 'ULTRA';
       else if (headerText.includes('AI PRO') || /\bPRO\b/.test(headerText)) planTier = 'PRO';
       else if (/\bFREE\b/.test(headerText)) planTier = 'FREE';
@@ -197,13 +278,15 @@
     }
 
     const candidates = document.querySelectorAll(
-      '[aria-label*="credit" i], [data-testid*="credit" i], header span, header div, nav span'
+      '[aria-label*="credit" i], [data-testid*="credit" i], header span, header div, header button, nav span, nav button, .cdk-overlay-pane span, .cdk-overlay-pane div'
     );
     for (const el of candidates) {
       const txt = (el.getAttribute('aria-label') || el.textContent || '').trim();
-      if (!/credits?\b/i.test(txt) || /generating will use/i.test(txt)) continue;
+      if (!/credits?\b/i.test(txt) || /generating\s+will\s+use/i.test(txt) || txt.length > 120) {
+        continue;
+      }
 
-      const ratioMatch = txt.replace(/,/g, '').match(/(\d{1,7})\s*(?:\/|of)\s*(\d{1,7})\s*credits?/i);
+      const ratioMatch = txt.replace(/,/g, '').match(/(\d{1,7})\s*(?:\/|of)\s*(\d{1,7})\s*(?:ai\s+|flow\s+)?credits?/i);
       if (ratioMatch) {
         return {
           remaining: Number.parseInt(ratioMatch[1], 10),
@@ -211,7 +294,9 @@
         };
       }
 
-      const singleMatch = txt.replace(/,/g, '').match(/(\d{1,7})\s*(?:flow\s+)?credits?\s*(?:left|remaining|available)?/i);
+      const singleMatch = txt
+        .replace(/,/g, '')
+        .match(/(\d{1,7})\s*(?:ai\s+|flow\s+)?credits?\s*(?:left|remaining|available)\b/i);
       if (singleMatch) {
         return {
           remaining: Number.parseInt(singleMatch[1], 10),
@@ -224,13 +309,16 @@
   }
 
   function extractLiveModels() {
-    const modelsLive = {};
+    const modelsLive = { ...lastDiscoveredModels };
     const optionNodes = document.querySelectorAll(
-      '[data-flow-model], [role="option"], [role="menuitemradio"], [data-testid*="model-option" i]'
+      '[data-flow-model], [role="option"], [role="menuitem"], [role="menuitemradio"], mat-option, [data-testid*="model-option" i]'
     );
 
     for (const node of optionNodes) {
-      const rawText = (node.getAttribute('data-flow-model') || node.textContent || '').trim();
+      const rawText = (node.getAttribute('data-flow-model') || node.textContent || '')
+        .replace(/\b(?:volume_up|arrow_drop_down|check)\b/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
       if (!rawText) continue;
       if (/deprecated/i.test(rawText) || node.getAttribute('aria-disabled') === 'true') {
         continue;
@@ -238,7 +326,7 @@
 
       const costAttr = node.getAttribute('data-credit-cost');
       if (costAttr !== null) {
-        const cleanName = rawText.replace(/\s+/g, ' ').slice(0, 64);
+        const cleanName = rawText.slice(0, 64);
         const parsedCost = parseIntegerFromText(costAttr);
         if (cleanName && parsedCost !== null) {
           modelsLive[cleanName] = parsedCost;
@@ -330,9 +418,273 @@
     return true;
   }
 
+  function triggerRealClick(el) {
+    if (!el) return;
+    if (typeof el.getBoundingClientRect === 'function' && typeof MouseEvent === 'function') {
+      const rect = el.getBoundingClientRect();
+      const clientX = rect.left + rect.width / 2;
+      const clientY = rect.top + rect.height / 2;
+      const opts = { bubbles: true, cancelable: true, composed: true, clientX, clientY, button: 0 };
+      if (typeof PointerEvent === 'function') {
+        el.dispatchEvent(new PointerEvent('pointerdown', { ...opts, pointerId: 1, isPrimary: true }));
+      }
+      el.dispatchEvent(new MouseEvent('mousedown', opts));
+      if (typeof PointerEvent === 'function') {
+        el.dispatchEvent(new PointerEvent('pointerup', { ...opts, pointerId: 1, isPrimary: true }));
+      }
+      el.dispatchEvent(new MouseEvent('mouseup', opts));
+    }
+    el.click();
+  }
+
+  function deriveDeterministicAssetId(rawSrc, mediaType = 'video', fallbackIndex = 0) {
+    let key = String(rawSrc || '').trim();
+    if (key) {
+      try {
+        const u = new URL(key, globalThis.location.origin);
+        key = `${u.hostname}${u.pathname}`;
+      } catch {
+        // Keep raw string if non-standard
+      }
+    } else {
+      key = `${mediaType}-${fallbackIndex}`;
+    }
+    let hash = 0x811c9dc5;
+    for (let i = 0; i < key.length; i += 1) {
+      hash ^= key.charCodeAt(i);
+      hash = Math.imul(hash, 0x01000193) >>> 0;
+    }
+    return `fbm_${mediaType}_${hash.toString(16).padStart(8, '0')}`;
+  }
+
+  function scanCreditQuoteFromRoot(root) {
+    if (!root) return null;
+    const candidates = root.querySelectorAll(
+      '[data-testid*="quote" i], [aria-live], span, div, p, button'
+    );
+    for (const node of candidates) {
+      const txt = (node.textContent || node.getAttribute('aria-label') || '').replace(/,/g, '').trim();
+      if (!txt || txt.length > 160) continue;
+      const willUseMatch = txt.match(/generating\s+will\s+use\s+(\d{1,5})\s+credits?/i);
+      if (willUseMatch) {
+        return {
+          quotedCredits: Number.parseInt(willUseMatch[1], 10),
+          source: 'dom_generating_will_use',
+        };
+      }
+      const btnCostMatch = txt.match(/\bgenerate\b[^0-9]{0,20}(\d{1,5})\s*credits?/i);
+      if (btnCostMatch) {
+        return {
+          quotedCredits: Number.parseInt(btnCostMatch[1], 10),
+          source: 'dom_generate_button',
+        };
+      }
+      if (/\bfree\b|\b0\s*credits?\b/i.test(txt) && /generate|generating|will\s+use/i.test(txt)) {
+        return { quotedCredits: 0, source: 'dom_zero_credit_badge' };
+      }
+    }
+    return null;
+  }
+
+  async function closeSettingsOverlayIfOpen(triggerBtn) {
+    const getOpenPanes = () =>
+      Array.from(document.querySelectorAll('.cdk-overlay-pane')).filter((p) =>
+        isElementVisibleInViewport(p, 20, 20)
+      );
+
+    for (let step = 0; step < 3; step += 1) {
+      if (getOpenPanes().length === 0) return;
+      const target = document.activeElement || document.body;
+      target.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true, cancelable: true })
+      );
+      await sleepMs(140);
+      if (getOpenPanes().length === 0) return;
+
+      const backdrop = document.querySelector('.cdk-overlay-backdrop');
+      if (backdrop) {
+        triggerRealClick(backdrop);
+        await sleepMs(140);
+        if (getOpenPanes().length === 0) return;
+      }
+
+      if (triggerBtn && step === 2) {
+        triggerRealClick(triggerBtn);
+        await sleepMs(140);
+      }
+    }
+  }
+
+  async function configureAngularSettingsOverlay(intent) {
+    const triggerBtn = document.querySelector(
+      '.settings-trigger-button, button[aria-label="Settings trigger" i]'
+    );
+    if (!triggerBtn) {
+      return false;
+    }
+
+    lastOverlayQuotedCredits = null;
+    triggerRealClick(triggerBtn);
+
+    let pane = null;
+    for (let i = 0; i < 15; i += 1) {
+      await sleepMs(80);
+      const panes = Array.from(document.querySelectorAll('.cdk-overlay-pane'));
+      pane = panes.find((p) => p.querySelector('[role="radiogroup"], [role="radio"]')) || null;
+      if (pane) break;
+    }
+
+    if (!pane) {
+      return false;
+    }
+
+    const clickRadioMatching = async (predicate) => {
+      const radios = Array.from(pane.querySelectorAll('[role="radio"]'));
+      const match = radios.find(predicate);
+      if (match && match.getAttribute('aria-checked') !== 'true') {
+        triggerRealClick(match);
+        await sleepMs(160);
+      }
+    };
+
+    // 1. Media type (Video vs Image)
+    await clickRadioMatching((r) => {
+      const iconTxt = (r.querySelector('mat-icon')?.textContent || '').trim().toLowerCase();
+      const fullTxt = (r.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+      if (intent.mediaType === 'video') {
+        return iconTxt === 'videocam' || /\bvideo\b/.test(fullTxt);
+      }
+      return iconTxt === 'image' || /\bimage\b/.test(fullTxt);
+    });
+
+    // 2. Aspect ratio (e.g., 9:16 -> crop_9_16, 16:9 -> crop_16_9)
+    if (intent.aspectRatio) {
+      const expectedIcon = `crop_${intent.aspectRatio.replace(':', '_')}`;
+      await clickRadioMatching((r) => {
+        const iconTxt = (r.querySelector('mat-icon')?.textContent || '').trim().toLowerCase();
+        const fullTxt = (r.textContent || '').replace(/\s+/g, ' ').trim();
+        return iconTxt === expectedIcon || fullTxt.includes(intent.aspectRatio);
+      });
+    }
+
+    // 3. Default output count to x1 so a single generation never silently bills x2/x4
+    await clickRadioMatching((r) => /^\s*x1\s*$/i.test(r.textContent || ''));
+
+    // 4. Model dropdown inside settings overlay
+    const modelDropdownBtn = Array.from(pane.querySelectorAll('button')).find((b) => {
+      const icons = Array.from(b.querySelectorAll('mat-icon')).map((i) => (i.textContent || '').trim());
+      return icons.includes('arrow_drop_down');
+    });
+
+    if (modelDropdownBtn && intent.model) {
+      const cleanModelLabel = (str) =>
+        String(str || '')
+          .replace(/\b(?:volume_up|arrow_drop_down|check)\b/gi, ' ')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .toLowerCase();
+
+      const desiredLower = cleanModelLabel(intent.model);
+      const currentLower = cleanModelLabel(modelDropdownBtn.textContent);
+
+      if (currentLower !== desiredLower) {
+        triggerRealClick(modelDropdownBtn);
+        await sleepMs(240);
+
+        const allPanes = Array.from(document.querySelectorAll('.cdk-overlay-pane'));
+        const menuPane = allPanes[allPanes.length - 1] || pane;
+        const menuItems = Array.from(
+          menuPane.querySelectorAll('[role="menuitem"], [role="menuitemradio"], [role="option"], mat-option')
+        );
+
+        let targetItem = menuItems.find(
+          (el) =>
+            cleanModelLabel(el.textContent) === desiredLower &&
+            !/deprecated/i.test(el.textContent || '') &&
+            el.getAttribute('aria-disabled') !== 'true'
+        );
+
+        if (!targetItem) {
+          targetItem = menuItems.find(
+            (el) =>
+              cleanModelLabel(el.textContent).includes(desiredLower) &&
+              !/deprecated/i.test(el.textContent || '') &&
+              el.getAttribute('aria-disabled') !== 'true'
+          );
+        }
+
+        if (targetItem) {
+          triggerRealClick(targetItem);
+          await sleepMs(240);
+        } else {
+          // Close only the nested model menu via Escape
+          (document.activeElement || document.body).dispatchEvent(
+            new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true, cancelable: true })
+          );
+          await sleepMs(160);
+        }
+      }
+    }
+
+    // 5. Capture live "Generating will use N credits" quote while settings pane is visible
+    await sleepMs(120);
+    const liveOverlayQuote = scanCreditQuoteFromRoot(pane);
+    if (liveOverlayQuote) {
+      lastOverlayQuotedCredits = {
+        quotedCredits: liveOverlayQuote.quotedCredits,
+        source: 'cdk_settings_overlay',
+      };
+      const activeModelName = modelDropdownBtn
+        ? String(modelDropdownBtn.textContent || '')
+            .replace(/\b(?:volume_up|arrow_drop_down|check)\b/gi, ' ')
+            .replace(/\s+/g, ' ')
+            .trim()
+        : intent.model || '';
+      if (activeModelName) {
+        lastDiscoveredModels[activeModelName] = liveOverlayQuote.quotedCredits;
+      }
+    } else if (intent.mediaType === 'image') {
+      lastOverlayQuotedCredits = { quotedCredits: 0, source: 'cdk_image_zero_credit' };
+    }
+
+    await closeSettingsOverlayIfOpen(triggerBtn);
+    return true;
+  }
+
   function findComposerInput() {
+    const editableSelectors = [
+      '.ProseMirror[contenteditable="true"]',
+      '[contenteditable="true"][role="textbox"]',
+      'main [contenteditable="true"]',
+      '[contenteditable="true"]',
+    ];
+    for (const sel of editableSelectors) {
+      const nodes = document.querySelectorAll(sel);
+      for (const node of nodes) {
+        if (isElementVisibleInViewport(node, 24, 12)) {
+          return node;
+        }
+      }
+    }
+
+    const textareaSelectors = [
+      'textarea[data-flow-prompt]',
+      'textarea[placeholder*="create" i]',
+      'textarea[placeholder*="prompt" i]',
+      'textarea[placeholder*="describe" i]',
+      'textarea',
+    ];
+    for (const sel of textareaSelectors) {
+      const nodes = document.querySelectorAll(sel);
+      for (const node of nodes) {
+        if (isElementVisibleInViewport(node, 24, 12)) {
+          return node;
+        }
+      }
+    }
+
     return document.querySelector(
-      'textarea[data-flow-prompt], textarea[placeholder*="prompt" i], textarea[placeholder*="describe" i], textarea, [contenteditable="true"][role="textbox"], main [contenteditable="true"]'
+      'textarea[data-flow-prompt], [contenteditable="true"][role="textbox"], main [contenteditable="true"], textarea'
     );
   }
 
@@ -340,44 +692,46 @@
     await ensureManualComposerMode();
     await nextAnimationFrame();
 
-    // Select media type tab/pill (Image vs Video) if present
-    const modeButtons = document.querySelectorAll('button, [role="tab"], [role="radio"]');
-    for (const btn of modeButtons) {
-      const txt = (btn.textContent || btn.getAttribute('aria-label') || '').trim().toLowerCase();
-      if (intent.mediaType === 'image' && (txt === 'image' || txt === 'images')) {
-        if (btn.getAttribute('aria-selected') !== 'true' && btn.getAttribute('aria-pressed') !== 'true') {
-          btn.click();
-        }
-        break;
-      }
-      if (intent.mediaType === 'video' && (txt === 'video' || txt === 'videos')) {
-        if (btn.getAttribute('aria-selected') !== 'true' && btn.getAttribute('aria-pressed') !== 'true') {
-          btn.click();
-        }
-        break;
-      }
-    }
+    const handledByOverlay = await configureAngularSettingsOverlay(intent);
 
-    // Select model option if matching selector exists
-    if (intent.model) {
-      const modelOption = Array.from(
-        document.querySelectorAll('[data-flow-model], [role="option"], [role="menuitemradio"], button')
-      ).find((el) => {
-        const name = (el.getAttribute('data-flow-model') || el.textContent || '').trim().toLowerCase();
-        return name === intent.model.toLowerCase() && !name.includes('deprecated');
-      });
-      if (modelOption) {
-        modelOption.click();
+    if (!handledByOverlay) {
+      // Legacy / flat DOM controls fallback
+      const modeButtons = document.querySelectorAll('button, [role="tab"], [role="radio"]');
+      for (const btn of modeButtons) {
+        const txt = (btn.textContent || btn.getAttribute('aria-label') || '').trim().toLowerCase();
+        if (intent.mediaType === 'image' && (txt === 'image' || txt === 'images')) {
+          if (btn.getAttribute('aria-selected') !== 'true' && btn.getAttribute('aria-pressed') !== 'true') {
+            triggerRealClick(btn);
+          }
+          break;
+        }
+        if (intent.mediaType === 'video' && (txt === 'video' || txt === 'videos')) {
+          if (btn.getAttribute('aria-selected') !== 'true' && btn.getAttribute('aria-pressed') !== 'true') {
+            triggerRealClick(btn);
+          }
+          break;
+        }
       }
-    }
 
-    // Select aspect ratio if specified
-    if (intent.aspectRatio) {
-      const ratioBtn = Array.from(document.querySelectorAll('button, [role="radio"], [role="option"]')).find(
-        (el) => (el.textContent || el.getAttribute('aria-label') || '').includes(intent.aspectRatio)
-      );
-      if (ratioBtn) {
-        ratioBtn.click();
+      if (intent.model) {
+        const modelOption = Array.from(
+          document.querySelectorAll('[data-flow-model], [role="option"], [role="menuitemradio"], button')
+        ).find((el) => {
+          const name = (el.getAttribute('data-flow-model') || el.textContent || '').trim().toLowerCase();
+          return name === intent.model.toLowerCase() && !name.includes('deprecated');
+        });
+        if (modelOption) {
+          triggerRealClick(modelOption);
+        }
+      }
+
+      if (intent.aspectRatio) {
+        const ratioBtn = Array.from(document.querySelectorAll('button, [role="radio"], [role="option"]')).find(
+          (el) => (el.textContent || el.getAttribute('aria-label') || '').includes(intent.aspectRatio)
+        );
+        if (ratioBtn) {
+          triggerRealClick(ratioBtn);
+        }
       }
     }
 
@@ -388,6 +742,7 @@
     }
 
     if (input instanceof HTMLTextAreaElement || input instanceof HTMLInputElement) {
+      input.focus();
       const proto = input instanceof HTMLTextAreaElement
         ? HTMLTextAreaElement.prototype
         : HTMLInputElement.prototype;
@@ -397,14 +752,49 @@
       } else {
         input.value = intent.prompt;
       }
-      input.dispatchEvent(new InputEvent('input', { bubbles: true, data: intent.prompt }));
+      input.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: intent.prompt }));
       input.dispatchEvent(new Event('change', { bubbles: true }));
     } else {
+      triggerRealClick(input);
       input.focus();
-      input.textContent = intent.prompt;
-      input.dispatchEvent(new InputEvent('input', { bubbles: true, data: intent.prompt }));
+      let insertedViaExecCommand = false;
+      try {
+        const selection = globalThis.getSelection?.();
+        if (selection) {
+          const range = document.createRange();
+          range.selectNodeContents(input);
+          selection.removeAllRanges();
+          selection.addRange(range);
+        }
+        if (typeof document.execCommand === 'function') {
+          insertedViaExecCommand = document.execCommand('insertText', false, intent.prompt);
+        }
+      } catch {
+        insertedViaExecCommand = false;
+      }
+
+      const probePrefix = intent.prompt.slice(0, 20).trim();
+      if (!insertedViaExecCommand || !(input.textContent || '').includes(probePrefix)) {
+        input.textContent = intent.prompt;
+        input.dispatchEvent(
+          new InputEvent('beforeinput', {
+            bubbles: true,
+            cancelable: true,
+            inputType: 'insertText',
+            data: intent.prompt,
+          })
+        );
+        input.dispatchEvent(
+          new InputEvent('input', {
+            bubbles: true,
+            inputType: 'insertText',
+            data: intent.prompt,
+          })
+        );
+      }
     }
 
+    await sleepMs(200);
     await nextAnimationFrame();
     return { ok: true };
   }
@@ -418,26 +808,21 @@
       }
     }
 
-    const candidates = document.querySelectorAll(
-      '[data-testid*="quote" i], [aria-live], form span, form div, footer span, button[type="submit"], main button'
-    );
-    for (const node of candidates) {
-      const txt = (node.textContent || node.getAttribute('aria-label') || '').replace(/,/g, '').trim();
-      const willUseMatch = txt.match(/generating\s+will\s+use\s+(\d{1,5})\s+credits?/i);
-      if (willUseMatch) {
-        return { quotedCredits: Number.parseInt(willUseMatch[1], 10), source: 'dom_generating_will_use' };
-      }
-      const btnCostMatch = txt.match(/\bgenerate\b[^0-9]{0,20}(\d{1,5})\s*credits?/i);
-      if (btnCostMatch) {
-        return { quotedCredits: Number.parseInt(btnCostMatch[1], 10), source: 'dom_generate_button' };
-      }
-      if (/\bfree\b|\b0\s*credits?\b/i.test(txt) && /generate|will use/i.test(txt)) {
-        return { quotedCredits: 0, source: 'dom_zero_credit_badge' };
-      }
+    const domQuote = scanCreditQuoteFromRoot(document);
+    if (domQuote) {
+      return domQuote;
+    }
+
+    if (lastOverlayQuotedCredits && Number.isFinite(lastOverlayQuotedCredits.quotedCredits)) {
+      return lastOverlayQuotedCredits;
     }
 
     if (intent.model && Object.hasOwn(liveModels, intent.model)) {
       return { quotedCredits: liveModels[intent.model], source: 'live_model_table' };
+    }
+
+    if (intent.mediaType === 'image') {
+      return { quotedCredits: 0, source: 'image_zero_credit_default' };
     }
 
     return { quotedCredits: null, source: 'unavailable' };
@@ -459,7 +844,8 @@
       return { ok: false, code: 'COMPOSER_NOT_FOUND', error: populated.error, status };
     }
 
-    const quote = readComposerCreditQuote(intent, status.modelsLive);
+    const refreshedModels = extractLiveModels();
+    const quote = readComposerCreditQuote(intent, refreshedModels);
     if (quote.quotedCredits === null) {
       return {
         ok: false,
@@ -478,17 +864,27 @@
       manualModeConfirmed: true,
       model: intent.model,
       mediaType: intent.mediaType,
-      status,
+      status: { ...status, modelsLive: refreshedModels },
     };
   }
 
   function findGenerateButton() {
     const explicit = document.querySelector('button[data-flow-generate], button[data-testid*="generate" i]');
-    if (explicit && !explicit.disabled) return explicit;
+    if (explicit && !explicit.disabled && explicit.getAttribute('aria-disabled') !== 'true') {
+      return explicit;
+    }
 
-    const buttons = document.querySelectorAll('main button, form button');
+    const iconSubmitNames = new Set(['arrow_forward', 'arrow_upward', 'send']);
+    const buttons = document.querySelectorAll('main button, form button, button');
     for (const btn of buttons) {
-      if (btn.disabled) continue;
+      if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') continue;
+      const icons = Array.from(btn.querySelectorAll('mat-icon')).map((i) =>
+        (i.textContent || '').trim().toLowerCase()
+      );
+      if (icons.some((name) => iconSubmitNames.has(name)) && isElementVisibleInViewport(btn, 16, 16)) {
+        return btn;
+      }
+
       const label = (btn.textContent || btn.getAttribute('aria-label') || '').trim().toLowerCase();
       if (label === 'generate' || label.startsWith('generate ') || label.includes('create video')) {
         return btn;
@@ -498,26 +894,57 @@
   }
 
   async function scrapeAssetCards(limit = 20) {
-    const cardNodes = document.querySelectorAll(
-      '[data-asset-id], [data-flow-asset-id], article[data-id], [data-testid*="asset-card" i], main figure'
+    const explicitCards = Array.from(
+      document.querySelectorAll(
+        '[data-asset-id], [data-flow-asset-id], [data-media-id], [data-flowbeam-asset-id], article[data-id], [data-testid*="asset-card" i], main figure'
+      )
     );
-    const sliced = Array.from(cardNodes).slice(0, Math.min(Math.max(1, limit), 100));
 
-    const items = await mapElementsBatched(sliced, (card) => {
-      const rawId =
+    const coveredMedia = new Set();
+    for (const card of explicitCards) {
+      if (card.matches?.('video, img')) {
+        coveredMedia.add(card);
+      }
+      card.querySelectorAll?.('video, img').forEach((m) => coveredMedia.add(m));
+    }
+
+    const standaloneVideos = Array.from(document.querySelectorAll('main video, video')).filter(
+      (v) => !coveredMedia.has(v) && Boolean(v.currentSrc || v.src)
+    );
+
+    const combinedNodes = [...explicitCards, ...standaloneVideos].slice(
+      0,
+      Math.min(Math.max(1, limit), 100)
+    );
+
+    const seenIds = new Set();
+    const items = await mapElementsBatched(combinedNodes, (card) => {
+      const isDirectVideo = card.tagName?.toLowerCase() === 'video';
+      const isDirectImg = card.tagName?.toLowerCase() === 'img';
+      const videoEl = isDirectVideo ? card : card.querySelector?.('video');
+      const imgEl = isDirectImg ? card : card.querySelector?.('img');
+      const mediaType = videoEl ? 'video' : 'image';
+      const src = videoEl?.currentSrc || videoEl?.src || imgEl?.currentSrc || imgEl?.src || '';
+
+      let rawId =
         card.getAttribute('data-asset-id') ||
         card.getAttribute('data-flow-asset-id') ||
+        card.getAttribute('data-media-id') ||
+        card.getAttribute('data-flowbeam-asset-id') ||
         card.getAttribute('data-id') ||
         card.id ||
         '';
-      const safeId = rawId.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 80);
-      const videoEl = card.querySelector('video');
-      const imgEl = card.querySelector('img');
-      const mediaType = videoEl ? 'video' : 'image';
-      const src = videoEl?.currentSrc || videoEl?.src || imgEl?.currentSrc || imgEl?.src || '';
+      let safeId = rawId.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 80);
+
+      if (!safeId && src) {
+        safeId = deriveDeterministicAssetId(src, mediaType, seenIds.size);
+        card.setAttribute('data-flowbeam-asset-id', safeId);
+      }
+
       const title = (
         card.getAttribute('data-prompt') ||
-        card.querySelector('figcaption, [data-testid*="prompt" i]')?.textContent ||
+        card.getAttribute('aria-label') ||
+        card.querySelector?.('figcaption, [data-testid*="prompt" i]')?.textContent ||
         imgEl?.alt ||
         ''
       )
@@ -536,7 +963,13 @@
       };
     });
 
-    return items.filter((item) => /^[A-Za-z0-9_-]{3,80}$/.test(item.assetId));
+    return items.filter((item) => {
+      if (!/^[A-Za-z0-9_-]{3,80}$/.test(item.assetId) || seenIds.has(item.assetId)) {
+        return false;
+      }
+      seenIds.add(item.assetId);
+      return true;
+    });
   }
 
   async function handleFlowGenerate(intent) {
@@ -556,7 +989,7 @@
       };
     }
 
-    const beforeAssets = await scrapeAssetCards(50);
+    const beforeAssets = await scrapeAssetCards(60);
     const knownIds = new Set(beforeAssets.map((a) => a.assetId));
     const creditsBefore = quoteRes.status.flowCredits.remaining;
 
@@ -572,12 +1005,12 @@
       };
     }
 
-    generateBtn.click();
+    triggerRealClick(generateBtn);
 
     // Poll cleanly for completion, challenge, or 403 error banner (up to 180s)
     const deadline = Date.now() + 180_000;
     while (Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 1_500));
+      await sleepMs(2_000);
 
       if (detectChallengeInDom()) {
         const pausedStatus = await scrapeFlowStatus();
@@ -602,7 +1035,7 @@
         };
       }
 
-      const currentAssets = await scrapeAssetCards(20);
+      const currentAssets = await scrapeAssetCards(40);
       const created = currentAssets.find((a) => !knownIds.has(a.assetId) && a.hasMediaSource);
       if (created) {
         const afterStatus = await scrapeFlowStatus();
@@ -661,15 +1094,20 @@
       };
     }
 
+    // Ensure any standalone <video> tiles are stamped with deterministic data-flowbeam-asset-id
+    await scrapeAssetCards(80);
     await nextAnimationFrame();
+
     const allCards = document.querySelectorAll(
-      '[data-asset-id], [data-flow-asset-id], article[data-id], [data-testid*="asset-card" i], main figure'
+      '[data-asset-id], [data-flow-asset-id], [data-media-id], [data-flowbeam-asset-id], article[data-id], [data-testid*="asset-card" i], main figure, main video, video'
     );
     let targetCard = null;
     for (const card of allCards) {
       const rawId = (
         card.getAttribute('data-asset-id') ||
         card.getAttribute('data-flow-asset-id') ||
+        card.getAttribute('data-media-id') ||
+        card.getAttribute('data-flowbeam-asset-id') ||
         card.getAttribute('data-id') ||
         card.id ||
         ''
@@ -693,7 +1131,7 @@
     const tierKeywords = EXPORT_TIER_LABELS[exportTier] || ['1080p'];
     let downloadUrl = targetCard.getAttribute(`data-export-url-${exportTier}`) || '';
 
-    if (!downloadUrl) {
+    if (!downloadUrl && typeof targetCard.querySelectorAll === 'function') {
       const tierOption = Array.from(targetCard.querySelectorAll('a[href], button[data-download-url]')).find(
         (el) => {
           const txt = (el.textContent || el.getAttribute('aria-label') || '').toLowerCase();
@@ -711,7 +1149,9 @@
     }
 
     if (!downloadUrl) {
-      const mediaNode = targetCard.querySelector('video, img');
+      const mediaNode = targetCard.matches?.('video, img')
+        ? targetCard
+        : targetCard.querySelector?.('video, img');
       downloadUrl = mediaNode?.currentSrc || mediaNode?.src || '';
     }
 

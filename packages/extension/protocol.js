@@ -47,6 +47,9 @@ export function sanitizeAccountTelemetry(raw = {}) {
     : 'UNKNOWN';
 
   const toSafeInt = (v, fallback = null) => {
+    if (v === null || v === undefined || v === '' || typeof v === 'boolean') {
+      return fallback;
+    }
     const n = Number(v);
     return Number.isFinite(n) && n >= 0 ? Math.floor(n) : fallback;
   };

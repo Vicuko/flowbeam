@@ -352,6 +352,9 @@ export function isValidAssetId(assetId: unknown): assetId is string {
 }
 
 function toSafeNonNegativeInt(value: unknown, fallback: number | null): number | null {
+  if (value === null || value === undefined || value === "" || typeof value === "boolean") {
+    return fallback;
+  }
   const num = Number(value);
   return Number.isFinite(num) && num >= 0 ? Math.floor(num) : fallback;
 }

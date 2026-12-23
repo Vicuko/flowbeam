@@ -544,5 +544,31 @@ describe('FlowBeam Security Attack-Vector Regression Suite', () => {
       );
       assert.equal(secCheckSrc.includes('maxBuffer'), true);
     });
+
+    it('preserves null credit balances instead of coercing null to 0 and ignores passive reCAPTCHA badges', async () => {
+      const { sanitizeAccountTelemetry: sanitizeNode } = await import('../src/protocol.mjs');
+      const { sanitizeAccountTelemetry: sanitizeExt } = await import(
+        '../packages/extension/protocol.js'
+      );
+
+      for (const fn of [sanitizeNode, sanitizeExt]) {
+        const snap = fn({
+          flowCredits: { remaining: null, monthlyAllowance: null, lastJobDelta: 0 },
+          health: { tabState: 'connected' },
+        });
+        assert.equal(snap.flowCredits.remaining, null);
+        assert.equal(snap.flowCredits.monthlyAllowance, null);
+      }
+
+      const contentSrc = fs.readFileSync(
+        path.join(REPO_ROOT, 'packages', 'extension', 'content-script.js'),
+        'utf8'
+      );
+      assert.equal(contentSrc.includes('.grecaptcha-badge'), true);
+      assert.equal(contentSrc.includes('isElementVisibleInViewport(frame, 180, 180)'), true);
+      assert.equal(contentSrc.includes("host === 'flow-content.google'"), true);
+      assert.equal(contentSrc.includes("'.settings-trigger-button"), true);
+    });
   });
 });
+

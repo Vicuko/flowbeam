@@ -257,7 +257,9 @@ function renderPopupState(state) {
   const allow = telemetry?.flowCredits?.monthlyAllowance;
   els.metricCredits.textContent =
     rem === null || rem === undefined
-      ? 'Open Flow tab'
+      ? tabState === 'connected'
+        ? 'Active in Flow'
+        : 'Open Flow tab'
       : allow
         ? `${rem.toLocaleString()} / ${allow.toLocaleString()}`
         : `${rem.toLocaleString()} cr`;
