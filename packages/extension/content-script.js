@@ -91,8 +91,30 @@
   }
 
   function nextAnimationFrame() {
+    if (
+      typeof document !== 'undefined' &&
+      document.visibilityState &&
+      document.visibilityState !== 'visible'
+    ) {
+      return new Promise((resolve) => setTimeout(resolve, 0));
+    }
     return new Promise((resolve) => {
-      globalThis.requestAnimationFrame(() => resolve());
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          resolve();
+        }
+      }, 50);
+      if (typeof globalThis.requestAnimationFrame === 'function') {
+        globalThis.requestAnimationFrame(() => {
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            resolve();
+          }
+        });
+      }
     });
   }
 
@@ -886,7 +908,31 @@
     );
   }
 
+  async function ensureFlowProjectCanvasOpen() {
+    if (findComposerInput()) {
+      return true;
+    }
+    const candidates = Array.from(document.querySelectorAll('button, a[href*="/project/"]'));
+    const newProjectBtn =
+      candidates.find((el) =>
+        /\bnew\s+project\b/i.test((el.textContent || el.getAttribute('aria-label') || '').trim())
+      ) || candidates.find((el) => el.matches?.('a[href*="/project/"]'));
+
+    if (!newProjectBtn) {
+      return false;
+    }
+    triggerRealClick(newProjectBtn);
+    for (let i = 0; i < 20; i += 1) {
+      await sleepMs(200);
+      if (findComposerInput()) {
+        return true;
+      }
+    }
+    return Boolean(findComposerInput());
+  }
+
   async function populateComposerFields(intent) {
+    await ensureFlowProjectCanvasOpen();
     await ensureManualComposerMode();
     await nextAnimationFrame();
 
@@ -936,7 +982,10 @@
     await nextAnimationFrame();
     const input = findComposerInput();
     if (!input) {
-      return { ok: false, error: 'Flow prompt composer is not visible on the active tab.' };
+      return {
+        ok: false,
+        error: 'Flow prompt composer is not open. Open a project on https://flow.google.com/ first.',
+      };
     }
 
     if (input instanceof HTMLTextAreaElement || input instanceof HTMLInputElement) {
@@ -973,7 +1022,13 @@
 
       const probePrefix = intent.prompt.slice(0, 20).trim();
       if (!insertedViaExecCommand || !(input.textContent || '').includes(probePrefix)) {
-        input.textContent = intent.prompt;
+        if (input.classList?.contains('ProseMirror') || input.querySelector?.('p')) {
+          const para = document.createElement('p');
+          para.textContent = intent.prompt;
+          input.replaceChildren(para);
+        } else {
+          input.textContent = intent.prompt;
+        }
         input.dispatchEvent(
           new InputEvent('beforeinput', {
             bubbles: true,
@@ -992,7 +1047,7 @@
       }
     }
 
-    await sleepMs(200);
+    await sleepMs(250);
     await nextAnimationFrame();
     return { ok: true };
   }
@@ -1199,7 +1254,11 @@
     const creditsBefore = quoteRes.status.flowCredits.remaining;
 
     await nextAnimationFrame();
-    const generateBtn = findGenerateButton();
+    let generateBtn = findGenerateButton();
+    for (let retry = 0; !generateBtn && retry < 15; retry += 1) {
+      await sleepMs(160);
+      generateBtn = findGenerateButton();
+    }
     if (!generateBtn) {
       return {
         ok: false,
@@ -1304,7 +1363,7 @@
     await nextAnimationFrame();
 
     const allCards = document.querySelectorAll(
-      '[data-asset-id], [data-flow-asset-id], [data-media-id], [data-flowbeam-asset-id], article[data-id], [data-testid*="asset-card" i], main figure, main video, video'
+      'flow-grid-tile-container, [data-asset-id], [data-flow-asset-id], [data-media-id], [data-flowbeam-asset-id], article[data-id], [data-testid*="asset-card" i], main figure, main video, video'
     );
     let targetCard = null;
     for (const card of allCards) {

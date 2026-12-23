@@ -209,12 +209,15 @@ export class FlowBeamClient {
     return headers;
   }
 
-  async #requestJson(pathname, { method = 'GET', body, timeoutMs, signal } = {}) {
+  async #requestJson(pathname, { method = 'GET', body, timeoutMs, relayTimeoutMs, signal } = {}) {
     this.#assertConfigured();
     const targetUrl = `${this.relayUrl}${pathname}`;
     const headers = this.#buildHeaders({
       Accept: 'application/json',
       ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+      ...(Number.isFinite(Number(relayTimeoutMs)) && Number(relayTimeoutMs) > 0
+        ? { 'X-FlowBeam-Timeout-Ms': String(Math.floor(Number(relayTimeoutMs))) }
+        : {}),
     });
 
     let res;
@@ -286,10 +289,19 @@ export class FlowBeamClient {
       });
     }
 
+    const defaultIntentTimeoutMs =
+      check.intent.action === 'flow_generate'
+        ? 240_000
+        : check.intent.action === 'flow_download_asset'
+          ? 120_000
+          : undefined;
+    const effectiveTimeoutMs = opts.timeoutMs ?? defaultIntentTimeoutMs;
+
     const response = await this.#requestJson('/v1/intents', {
       method: 'POST',
       body: check.intent,
-      timeoutMs: opts.timeoutMs,
+      timeoutMs: effectiveTimeoutMs,
+      relayTimeoutMs: effectiveTimeoutMs,
       signal: opts.signal,
     });
 

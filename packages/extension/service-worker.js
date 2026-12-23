@@ -857,7 +857,16 @@ async function ensureRelayWebSocket(forceReconnect = false) {
           const intentPayload = msg.intent || msg.payload || {};
           if (!jobId) return;
 
-          const outcome = await executeValidatedIntent(jobId, intentPayload);
+          let outcome;
+          try {
+            outcome = await executeValidatedIntent(jobId, intentPayload);
+          } catch (err) {
+            outcome = {
+              ok: false,
+              error: err instanceof Error ? err.message : 'Unhandled extension job execution error.',
+              creditsCharged: 0,
+            };
+          }
           if (ws.readyState === WebSocket.OPEN) {
             ws.send(
               JSON.stringify({
@@ -866,7 +875,7 @@ async function ensureRelayWebSocket(forceReconnect = false) {
                 ok: outcome.ok,
                 ...(outcome.ok ? { result: outcome.result } : { error: outcome.error }),
                 creditsCharged: outcome.creditsCharged || 0,
-                telemetry: outcome.telemetry,
+                ...(outcome.telemetry ? { telemetry: outcome.telemetry } : {}),
               })
             );
           }
