@@ -16,6 +16,7 @@
   globalThis.__FLOWBEAM_CONTENT_SCRIPT_LOADED__ = true;
 
   const BATCH_SIZE = 20;
+  const MAX_EXPORT_BYTES = 50 * 1024 * 1024;
 
   const EXPORT_TIER_LABELS = Object.freeze({
     '270p_gif': ['270p', 'animated gif', 'gif'],
@@ -23,6 +24,26 @@
     '1080p_upscaled': ['1080p', '1080p upscaled'],
     '4k_upscaled_paid': ['4k', '4k upscaled'],
   });
+
+  function isAllowedFlowMediaUrl(parsedUrl, pageOrigin = globalThis.location.origin) {
+    if (!(parsedUrl instanceof URL)) {
+      return false;
+    }
+    if (parsedUrl.protocol === 'blob:') {
+      return parsedUrl.href.startsWith(`blob:${pageOrigin}/`);
+    }
+    if (parsedUrl.protocol === 'https:') {
+      const host = parsedUrl.hostname.toLowerCase();
+      return (
+        host === 'flow.google.com' ||
+        host.endsWith('.googleusercontent.com') ||
+        host.endsWith('.googleapis.com') ||
+        host.endsWith('.ggpht.com') ||
+        host.endsWith('.gstatic.com')
+      );
+    }
+    return false;
+  }
 
   function nextAnimationFrame() {
     return new Promise((resolve) => {
@@ -703,17 +724,50 @@
       };
     }
 
-    const parsedUrl = new URL(downloadUrl, globalThis.location.origin);
-    if (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'blob:') {
+    let parsedUrl;
+    try {
+      parsedUrl = new URL(downloadUrl, globalThis.location.origin);
+    } catch {
       return {
         ok: false,
-        code: 'UNSAFE_MEDIA_PROTOCOL',
-        error: 'Refusing non-HTTPS/blob media URL.',
+        code: 'UNSAFE_MEDIA_ORIGIN',
+        error: 'Refusing malformed media URL.',
+        status,
+      };
+    }
+    if (!isAllowedFlowMediaUrl(parsedUrl)) {
+      return {
+        ok: false,
+        code: 'UNSAFE_MEDIA_ORIGIN',
+        error: 'Refusing media URL outside allowlisted Google Flow origins.',
         status,
       };
     }
 
     const resp = await fetch(parsedUrl.href, { credentials: 'same-origin' });
+    if (resp.url) {
+      let finalUrl;
+      try {
+        finalUrl = new URL(resp.url, globalThis.location.origin);
+      } catch {
+        await resp.body?.cancel?.().catch(() => {});
+        return {
+          ok: false,
+          code: 'UNSAFE_MEDIA_ORIGIN',
+          error: 'Refusing malformed post-redirect media URL.',
+          status,
+        };
+      }
+      if (!isAllowedFlowMediaUrl(finalUrl)) {
+        await resp.body?.cancel?.().catch(() => {});
+        return {
+          ok: false,
+          code: 'UNSAFE_MEDIA_ORIGIN',
+          error: 'Refusing post-redirect media URL outside allowlisted Google Flow origins.',
+          status,
+        };
+      }
+    }
     if (resp.status === 403) {
       return {
         ok: false,
@@ -732,8 +786,30 @@
       };
     }
 
+    const contentLengthHeader = resp.headers.get('content-length');
+    if (contentLengthHeader !== null && contentLengthHeader.trim() !== '') {
+      const declaredBytes = Number(contentLengthHeader);
+      if (Number.isFinite(declaredBytes) && declaredBytes > MAX_EXPORT_BYTES) {
+        await resp.body?.cancel?.().catch(() => {});
+        return {
+          ok: false,
+          code: 'ASSET_TOO_LARGE',
+          error: `Asset exceeds maximum export size of ${MAX_EXPORT_BYTES} bytes.`,
+          status,
+        };
+      }
+    }
+
     const contentType = resp.headers.get('content-type') || 'application/octet-stream';
     const buf = await resp.arrayBuffer();
+    if (buf.byteLength > MAX_EXPORT_BYTES) {
+      return {
+        ok: false,
+        code: 'ASSET_TOO_LARGE',
+        error: `Asset exceeds maximum export size of ${MAX_EXPORT_BYTES} bytes.`,
+        status,
+      };
+    }
     const digestBuf = await globalThis.crypto.subtle.digest('SHA-256', buf);
     const sha256 = Array.from(new Uint8Array(digestBuf), (b) => b.toString(16).padStart(2, '0')).join('');
 
@@ -750,8 +826,17 @@
     };
   }
 
-  chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (!message || message.target !== 'FLOWBEAM_CONTENT') {
+      return false;
+    }
+
+    if (!(sender && sender.id === chrome.runtime.id && !sender.tab)) {
+      sendResponse({
+        ok: false,
+        code: 'FORBIDDEN_SENDER',
+        error: 'Untrusted message sender context.',
+      });
       return false;
     }
 

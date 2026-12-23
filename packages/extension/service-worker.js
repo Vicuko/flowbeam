@@ -26,6 +26,14 @@ const HEARTBEAT_ALARM = 'flowbeam-heartbeat';
 const BURST_WINDOW_MS = 10 * 60 * 1_000;
 const CHECKPOINT_TIMEOUT_MS = 120_000;
 const FLOW_ORIGIN_PATTERN = 'https://flow.google.com/*';
+const POPUP_MESSAGE_TYPES = new Set([
+  'GET_POPUP_STATE',
+  'SAVE_POPUP_CONFIG',
+  'SET_AUTONOMY_MODE',
+  'MINT_SESSION_TOKEN',
+  'RESOLVE_CHECKPOINT',
+  'RESET_CIRCUIT_BREAKER',
+]);
 
 const DEFAULT_CONFIG = Object.freeze({
   relayUrl: '',
@@ -36,6 +44,91 @@ const DEFAULT_CONFIG = Object.freeze({
   defaultSessionMaxCredits: 150,
   defaultSessionTtlSec: DEFAULT_SESSION_TTL_SEC,
 });
+
+/**
+ * Verifies intra-extension message sender privilege boundaries so compromised or
+ * untrusted contexts cannot invoke privileged popup or telemetry handlers.
+ */
+export function isTrustedExtensionSender(sender, expectedRole) {
+  if (!sender || typeof sender !== 'object') {
+    return false;
+  }
+  if (
+    typeof chrome === 'undefined' ||
+    !chrome.runtime ||
+    typeof chrome.runtime.id !== 'string' ||
+    !chrome.runtime.id
+  ) {
+    return false;
+  }
+  if (sender.id !== chrome.runtime.id) {
+    return false;
+  }
+
+  if (expectedRole === 'popup') {
+    if (sender.tab) {
+      return false;
+    }
+    const popupPrefix = chrome.runtime.getURL('popup/');
+    if (typeof sender.url !== 'string' || !sender.url.startsWith(popupPrefix)) {
+      return false;
+    }
+    try {
+      return new URL(sender.url).href.startsWith(popupPrefix);
+    } catch {
+      return false;
+    }
+  }
+
+  if (expectedRole === 'flow_content') {
+    if (
+      typeof sender.tab?.url !== 'string' ||
+      !sender.tab.url.startsWith('https://flow.google.com/')
+    ) {
+      return false;
+    }
+    try {
+      return new URL(sender.tab.url).origin === 'https://flow.google.com';
+    } catch {
+      return false;
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Mints a replay-guarded HMAC-SHA256 WebSocket subprotocol ticket
+ * (`flowbeam-hmac.<ts>.<nonceHex>.<sigHex>`), replacing legacy raw
+ * `flowbeam-secret.` subprotocol authentication without exposing the secret on the wire.
+ */
+export async function mintWsHmacSubprotocol(adminSecret, nowMs = Date.now()) {
+  const secret = typeof adminSecret === 'string' ? adminSecret : '';
+  if (!secret) {
+    throw new Error('Admin pairing secret is required to mint WebSocket ticket.');
+  }
+  const ts = Math.trunc(Number(nowMs));
+  if (!Number.isFinite(ts) || ts < 0) {
+    throw new Error('Valid timestamp is required to mint WebSocket ticket.');
+  }
+
+  const nonceBytes = new Uint8Array(16);
+  globalThis.crypto.getRandomValues(nonceBytes);
+  const nonceHex = Array.from(nonceBytes, (b) => b.toString(16).padStart(2, '0')).join('');
+
+  const encoder = new TextEncoder();
+  const key = await globalThis.crypto.subtle.importKey(
+    'raw',
+    encoder.encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+  const message = `flowbeam-ws-v1:${ts}:${nonceHex}`;
+  const sigBuf = await globalThis.crypto.subtle.sign('HMAC', key, encoder.encode(message));
+  const sigHex = Array.from(new Uint8Array(sigBuf), (b) => b.toString(16).padStart(2, '0')).join('');
+  return `flowbeam-hmac.${ts}.${nonceHex}.${sigHex}`;
+}
 
 // Runtime-only handle for the active WebSocket transport and pending checkpoint resolvers.
 // Durable truth always lives in `chrome.storage.local` and `chrome.storage.session`.
@@ -353,7 +446,6 @@ async function uploadAssetBlobToRelay(assetId, contentType, sha256, base64Data) 
     method: 'PUT',
     headers: {
       Authorization: `Bearer ${config.adminSecret}`,
-      'x-flowbeam-admin-secret': config.adminSecret,
       'Content-Type': contentType || 'application/octet-stream',
       'x-flowbeam-sha256': sha256 || '',
     },
@@ -674,10 +766,9 @@ async function ensureRelayWebSocket(forceReconnect = false) {
   await setWsMeta({ state: 'connecting', relayOrigin: endpoints.httpBase, lastError: '' });
 
   try {
-    const ws = new WebSocket(endpoints.wsUrl, [
-      'flowbeam-v1',
-      `flowbeam-secret.${config.adminSecret}`,
-    ]);
+    // Replay-guarded HMAC-SHA256 ticket (upgraded from legacy flowbeam-secret. subprotocol).
+    const wsAuthSubprotocol = await mintWsHmacSubprotocol(config.adminSecret);
+    const ws = new WebSocket(endpoints.wsUrl, ['flowbeam-v1', wsAuthSubprotocol]);
     activeSocket = ws;
 
     ws.addEventListener('open', async () => {
@@ -773,7 +864,6 @@ async function mintScopedSessionToken(options = {}) {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${config.adminSecret}`,
-      'x-flowbeam-admin-secret': config.adminSecret,
       'Content-Type': 'application/json',
     },
     body: JSON.stringify({
@@ -821,174 +911,211 @@ async function mintScopedSessionToken(options = {}) {
 // Top-Level Synchronous Chrome Event Listener Registrations (Mandatory MV3)
 // ============================================================================
 
-chrome.runtime.onInstalled.addListener((details) => {
-  (async () => {
-    if (details.reason === 'install') {
-      await chrome.storage.local.set({ flowbeamConfig: { ...DEFAULT_CONFIG } });
-    }
-    await chrome.alarms.create(HEARTBEAT_ALARM, { periodInMinutes: 0.5 });
-    await refreshAndPublishTelemetry();
-    await ensureRelayWebSocket();
-  })();
-});
-
-chrome.alarms.onAlarm.addListener((alarm) => {
-  if (alarm.name !== HEARTBEAT_ALARM) return;
-  (async () => {
-    await ensureRelayWebSocket();
-    await refreshAndPublishTelemetry();
-  })();
-});
-
-chrome.tabs.onUpdated.addListener((_tabId, changeInfo, tab) => {
-  if (changeInfo.status !== 'complete') return;
-  if (!tab.url || !tab.url.startsWith('https://flow.google.com/')) return;
-  (async () => {
-    await refreshAndPublishTelemetry();
-    await ensureRelayWebSocket();
-  })();
-});
-
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
-  (async () => {
-    try {
-      const type = message?.type;
-
-      if (type === 'FLOW_CONTENT_TELEMETRY') {
-        const telemetry = await refreshAndPublishTelemetry(message.status || null);
-        await ensureRelayWebSocket();
-        sendResponse({ ok: true, telemetry });
-        return;
-      }
-
-      if (type === 'GET_POPUP_STATE') {
+if (typeof chrome !== 'undefined' && chrome.runtime) {
+  if (chrome.runtime.onInstalled) {
+    chrome.runtime.onInstalled.addListener((details) => {
+      (async () => {
+        if (details.reason === 'install') {
+          await chrome.storage.local.set({ flowbeamConfig: { ...DEFAULT_CONFIG } });
+        }
         await chrome.alarms.create(HEARTBEAT_ALARM, { periodInMinutes: 0.5 });
-        const [config, telemetry, sessionStore] = await Promise.all([
-          getConfig(),
-          refreshAndPublishTelemetry(),
-          chrome.storage.session.get([
-            'wsConnectionMeta',
-            'checkpointQueue',
-            'activeSessionMeta',
-            'activeJitter',
-          ]),
-        ]);
+        await refreshAndPublishTelemetry();
+        await ensureRelayWebSocket();
+      })();
+    });
+  }
+
+  if (chrome.alarms?.onAlarm) {
+    chrome.alarms.onAlarm.addListener((alarm) => {
+      if (alarm.name !== HEARTBEAT_ALARM) return;
+      (async () => {
+        await ensureRelayWebSocket();
+        await refreshAndPublishTelemetry();
+      })();
+    });
+  }
+
+  if (chrome.tabs?.onUpdated) {
+    chrome.tabs.onUpdated.addListener((_tabId, changeInfo, tab) => {
+      if (changeInfo.status !== 'complete') return;
+      if (!tab.url || !tab.url.startsWith('https://flow.google.com/')) return;
+      (async () => {
+        await refreshAndPublishTelemetry();
+        await ensureRelayWebSocket();
+      })();
+    });
+  }
+
+  if (chrome.runtime.onMessage) {
+    chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+      const type = message?.type;
+      const expectedRole =
+        type === 'FLOW_CONTENT_TELEMETRY'
+          ? 'flow_content'
+          : POPUP_MESSAGE_TYPES.has(type)
+            ? 'popup'
+            : null;
+
+      if (expectedRole) {
+        if (!isTrustedExtensionSender(sender, expectedRole)) {
+          sendResponse({
+            ok: false,
+            code: 'FORBIDDEN_SENDER',
+            error: 'Untrusted message sender context.',
+          });
+          return false;
+        }
+      } else if (
+        !isTrustedExtensionSender(sender, 'popup') &&
+        !isTrustedExtensionSender(sender, 'flow_content')
+      ) {
         sendResponse({
-          ok: true,
-          config: {
-            ...config,
-            hasAdminSecret: Boolean(config.adminSecret),
-            adminSecret: '', // Never echo stored admin secret back to UI DOM
-          },
-          telemetry,
-          wsConnectionMeta: sessionStore.wsConnectionMeta || { state: 'disconnected' },
-          checkpointQueue: sessionStore.checkpointQueue || [],
-          activeSessionMeta: sessionStore.activeSessionMeta || null,
-          activeJitter: sessionStore.activeJitter || null,
+          ok: false,
+          code: 'FORBIDDEN_SENDER',
+          error: 'Untrusted message sender context.',
         });
-        return;
+        return false;
       }
 
-      if (type === 'SAVE_POPUP_CONFIG') {
-        const current = await getConfig();
-        const incoming = message.config || {};
-        const endpoints = normalizeRelayEndpoints(incoming.relayUrl);
-        if (!endpoints) {
+      (async () => {
+        try {
+          if (type === 'FLOW_CONTENT_TELEMETRY') {
+            const telemetry = await refreshAndPublishTelemetry(message.status || null);
+            await ensureRelayWebSocket();
+            sendResponse({ ok: true, telemetry });
+            return;
+          }
+
+          if (type === 'GET_POPUP_STATE') {
+            await chrome.alarms.create(HEARTBEAT_ALARM, { periodInMinutes: 0.5 });
+            const [config, telemetry, sessionStore] = await Promise.all([
+              getConfig(),
+              refreshAndPublishTelemetry(),
+              chrome.storage.session.get([
+                'wsConnectionMeta',
+                'checkpointQueue',
+                'activeSessionMeta',
+                'activeJitter',
+              ]),
+            ]);
+            sendResponse({
+              ok: true,
+              config: {
+                ...config,
+                hasAdminSecret: Boolean(config.adminSecret),
+                adminSecret: '', // Never echo stored admin secret back to UI DOM
+              },
+              telemetry,
+              wsConnectionMeta: sessionStore.wsConnectionMeta || { state: 'disconnected' },
+              checkpointQueue: sessionStore.checkpointQueue || [],
+              activeSessionMeta: sessionStore.activeSessionMeta || null,
+              activeJitter: sessionStore.activeJitter || null,
+            });
+            return;
+          }
+
+          if (type === 'SAVE_POPUP_CONFIG') {
+            const current = await getConfig();
+            const incoming = message.config || {};
+            const endpoints = normalizeRelayEndpoints(incoming.relayUrl);
+            if (!endpoints) {
+              sendResponse({
+                ok: false,
+                error: 'Relay URL must be a valid https:// origin (or http://127.0.0.1 for local dev).',
+              });
+              return;
+            }
+
+            const nextSecret =
+              typeof incoming.adminSecret === 'string' && incoming.adminSecret.trim().length > 0
+                ? incoming.adminSecret.trim()
+                : current.adminSecret;
+
+            if (!nextSecret || nextSecret.length < 16) {
+              sendResponse({
+                ok: false,
+                error: 'Admin Pairing Secret must be at least 16 characters.',
+              });
+              return;
+            }
+
+            const updatedConfig = {
+              relayUrl: endpoints.httpBase,
+              adminSecret: nextSecret,
+              accountAliasOverride: String(incoming.accountAliasOverride || '')
+                .replace(/[^A-Za-z0-9_-]/g, '')
+                .slice(0, 24),
+              autonomyMode: incoming.autonomyMode === 'auto' ? 'auto' : 'checkpoint',
+              dailyCreditLimit: Math.max(
+                0,
+                Math.min(10_000, Math.floor(Number(incoming.dailyCreditLimit) || 500))
+              ),
+              defaultSessionMaxCredits: Math.max(
+                0,
+                Math.min(5_000, Math.floor(Number(incoming.defaultSessionMaxCredits) || 150))
+              ),
+              defaultSessionTtlSec: DEFAULT_SESSION_TTL_SEC,
+            };
+
+            await chrome.storage.local.set({ flowbeamConfig: updatedConfig });
+            await ensureRelayWebSocket(true);
+            const telemetry = await refreshAndPublishTelemetry();
+            sendResponse({ ok: true, telemetry });
+            return;
+          }
+
+          if (type === 'SET_AUTONOMY_MODE') {
+            const current = await getConfig();
+            const autonomyMode = message.autonomyMode === 'auto' ? 'auto' : 'checkpoint';
+            await chrome.storage.local.set({
+              flowbeamConfig: { ...current, autonomyMode },
+            });
+            const telemetry = await refreshAndPublishTelemetry();
+            sendResponse({ ok: true, autonomyMode, telemetry });
+            return;
+          }
+
+          if (type === 'MINT_SESSION_TOKEN') {
+            const minted = await mintScopedSessionToken({
+              maxSessionCredits: message.maxSessionCredits,
+              ttlSec: DEFAULT_SESSION_TTL_SEC,
+            });
+            sendResponse(minted);
+            return;
+          }
+
+          if (type === 'RESOLVE_CHECKPOINT') {
+            const jobId = String(message.jobId || '');
+            const approved = Boolean(message.approved);
+            const entry = checkpointResolvers.get(jobId);
+            if (entry) {
+              await entry.resolve({
+                approved,
+                reason: approved ? '' : 'Rejected by user in FlowBeam popup.',
+              });
+            } else {
+              await removeCheckpointItem(jobId);
+            }
+            sendResponse({ ok: true });
+            return;
+          }
+
+          if (type === 'RESET_CIRCUIT_BREAKER') {
+            const safety = await resetCircuitBreaker();
+            sendResponse({ ok: true, safety });
+            return;
+          }
+
+          sendResponse({ ok: false, error: `Unknown message type "${String(type)}".` });
+        } catch (err) {
           sendResponse({
             ok: false,
-            error: 'Relay URL must be a valid https:// origin (or http://127.0.0.1 for local dev).',
+            error: err instanceof Error ? err.message : 'Service worker message handler failed.',
           });
-          return;
         }
+      })();
 
-        const nextSecret =
-          typeof incoming.adminSecret === 'string' && incoming.adminSecret.trim().length > 0
-            ? incoming.adminSecret.trim()
-            : current.adminSecret;
-
-        if (!nextSecret || nextSecret.length < 16) {
-          sendResponse({
-            ok: false,
-            error: 'Admin Pairing Secret must be at least 16 characters.',
-          });
-          return;
-        }
-
-        const updatedConfig = {
-          relayUrl: endpoints.httpBase,
-          adminSecret: nextSecret,
-          accountAliasOverride: String(incoming.accountAliasOverride || '')
-            .replace(/[^A-Za-z0-9_-]/g, '')
-            .slice(0, 24),
-          autonomyMode: incoming.autonomyMode === 'auto' ? 'auto' : 'checkpoint',
-          dailyCreditLimit: Math.max(
-            0,
-            Math.min(10_000, Math.floor(Number(incoming.dailyCreditLimit) || 500))
-          ),
-          defaultSessionMaxCredits: Math.max(
-            0,
-            Math.min(5_000, Math.floor(Number(incoming.defaultSessionMaxCredits) || 150))
-          ),
-          defaultSessionTtlSec: DEFAULT_SESSION_TTL_SEC,
-        };
-
-        await chrome.storage.local.set({ flowbeamConfig: updatedConfig });
-        await ensureRelayWebSocket(true);
-        const telemetry = await refreshAndPublishTelemetry();
-        sendResponse({ ok: true, telemetry });
-        return;
-      }
-
-      if (type === 'SET_AUTONOMY_MODE') {
-        const current = await getConfig();
-        const autonomyMode = message.autonomyMode === 'auto' ? 'auto' : 'checkpoint';
-        await chrome.storage.local.set({
-          flowbeamConfig: { ...current, autonomyMode },
-        });
-        const telemetry = await refreshAndPublishTelemetry();
-        sendResponse({ ok: true, autonomyMode, telemetry });
-        return;
-      }
-
-      if (type === 'MINT_SESSION_TOKEN') {
-        const minted = await mintScopedSessionToken({
-          maxSessionCredits: message.maxSessionCredits,
-          ttlSec: DEFAULT_SESSION_TTL_SEC,
-        });
-        sendResponse(minted);
-        return;
-      }
-
-      if (type === 'RESOLVE_CHECKPOINT') {
-        const jobId = String(message.jobId || '');
-        const approved = Boolean(message.approved);
-        const entry = checkpointResolvers.get(jobId);
-        if (entry) {
-          await entry.resolve({
-            approved,
-            reason: approved ? '' : 'Rejected by user in FlowBeam popup.',
-          });
-        } else {
-          await removeCheckpointItem(jobId);
-        }
-        sendResponse({ ok: true });
-        return;
-      }
-
-      if (type === 'RESET_CIRCUIT_BREAKER') {
-        const safety = await resetCircuitBreaker();
-        sendResponse({ ok: true, safety });
-        return;
-      }
-
-      sendResponse({ ok: false, error: `Unknown message type "${String(type)}".` });
-    } catch (err) {
-      sendResponse({
-        ok: false,
-        error: err instanceof Error ? err.message : 'Service worker message handler failed.',
-      });
-    }
-  })();
-
-  return true;
-});
+      return true;
+    });
+  }
+}
