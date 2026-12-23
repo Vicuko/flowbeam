@@ -210,7 +210,12 @@ export function runSecurityCheck(rootDir = REPO_ROOT) {
       const logOut = execFileSync(
         'git',
         ['log', '--all', '--format=%H%x09%an%x09%ae%x09%cn%x09%ce%x09%B%x1e'],
-        { cwd: rootDir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }
+        {
+          cwd: rootDir,
+          encoding: 'utf8',
+          maxBuffer: 32 * 1024 * 1024,
+          stdio: ['ignore', 'pipe', 'ignore'],
+        }
       );
       const commits = logOut.split('\x1e').map((s) => s.trim()).filter(Boolean);
       for (const entry of commits) {
@@ -239,7 +244,10 @@ export function runSecurityCheck(rootDir = REPO_ROOT) {
           }
         }
       }
-    } catch {
+    } catch (err) {
+      if (err?.code === 'ENOBUFS') {
+        findings.push('[git] Git history audit exceeded 32 MB maxBuffer limit.');
+      }
       // Empty repo before first commit — safe to ignore.
     }
   }
