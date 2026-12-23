@@ -194,19 +194,21 @@ flowbeam init
 | Variable | Scope | Purpose |
 | :--- | :--- | :--- |
 | `ADMIN_PAIRING_SECRET` | Cloudflare Worker Secret & Chrome Extension Popup | Authenticates outbound Extension WebSocket (`GET /v1/ws`), session token minting (`POST /v1/sessions`), and asset uploads (`PUT /v1/assets/:assetId`). Never shared with remote VMs. |
+| `ALLOWED_EXTENSION_IDS` | Optional Cloudflare Worker Var | Comma-separated 32-char Chrome extension IDs (`[a-p]{32}`) pinned for CSWSH `Origin` checks on `GET /v1/ws` and CORS. |
 | `FLOWBEAM_RELAY_URL` | CLI / MCP Client / Remote VM | Base HTTPS URL of your private Cloudflare Worker Relay (e.g. `https://flowbeam-relay.<subdomain>.workers.dev`). |
 | `FLOWBEAM_RELAY_TOKEN` | CLI / MCP Client / Remote VM | Short-lived, budget-capped session token (`fbm_sess_<48-hex>`) authenticating `GET /v1/status`, `POST /v1/intents`, `GET /v1/assets/:assetId`, and `POST /mcp`. |
 | `FLOWBEAM_ACCOUNT_ALIAS` | Optional Client / Extension Label | Opaque non-PII account alias (e.g. `FLOW-01`) shown in status banners. |
+| `FLOWBEAM_DOWNLOAD_DIR` | Optional MCP Server Env Var | Extra sandbox root directory allowed for `flow_download_asset` writes alongside `cwd` and `os.tmpdir()`. |
 
 ---
 
 ## 5-Layer Zero-Trust Security Model
 
-1. **Browser-Locked Credentials & Narrow MV3 Origin Scope:** `manifest.json` requests only `https://flow.google.com/*` (`storage`, `alarms`, `tabs`, `scripting`). No `cookies`, `debugger`, `history`, or `<all_urls>` permissions exist. Google cookies and hardware-bound DBSC keys never leave Chrome.
-2. **Typed Intent Allowlist & Anti-Smuggling Schema:** `validateAgentIntent()` accepts only the 5 typed actions above, requires an explicit integer `maxCredits` ceiling, and rejects any payload containing `script`, `eval`, `code`, `selector`, `xpath`, `cookies`, or `url`.
-3. **SHA-256 Hashed Ephemeral Session Tokens:** `fbm_sess_<48-hex>` tokens default to a `4h` TTL (`24h` hard maximum) with an explicit `maxSessionCredits` cap. The Relay stores **only** SHA-256 digests in SQLite and compares secrets in constant time (`verifySecretConstantTime`).
-4. **Human Pacing, Checkpoint Mode & 2-Strike Circuit Breaker:** `Checkpoint` mode requires local human approval by default. Automated jobs enforce unbiased Web Crypto CSPRNG jitter (`15–35s`), a rolling `5` jobs / `10m` burst cap, and an immediate circuit breaker on CAPTCHA detection or `2` consecutive HTTP `403` responses.
-5. **PII-Stripped Telemetry & Deterministic Repo Gate:** `sanitizeAccountTelemetry()` strips any email-like string to an opaque alias before serialization, and `npm run security:check` enforces zero leaked keys, zero PII/workstation paths, and zero credential-exfiltration APIs on every commit and CI run.
+1. **Browser-Locked Credentials, Origin Scope & Sender Isolation:** `manifest.json` requests only `https://flow.google.com/*` (`storage`, `alarms`, `tabs`, `scripting`) with zero `cookies`, `debugger`, `history`, or `<all_urls>` permissions. `service-worker.js` and `content-script.js` enforce intra-extension sender isolation (`popup/` vs `flow_content`), and media exports pass a strict Google host SSRF allowlist (`isAllowedFlowMediaUrl`), post-redirect URL check, and `50 MB` cap.
+2. **Typed Intent Allowlist, Batch Caps & Output Sandbox:** `validateAgentIntent()` accepts only the 5 typed actions above with mandatory integer `maxCredits` and rejects `script`, `eval`, `code`, `selector`, `xpath`, `cookies`, or `url`. Relay and stdio enforce `MAX_JSONRPC_BATCH = 20`, `128 KB` stdio line limits, atomic SQLite `transactionSync` reservation (`MAX_CONCURRENT_JOBS = 8`), and MCP `flow_download_asset` path/symlink/dot-segment/extension confinement (`UNSAFE_OUTPUT_PATH`).
+3. **HMAC-SHA256 Tickets, CSWSH Guard, Rate Limits & Headers:** `fbm_sess_<48-hex>` tokens (`4h` default, `24h` max) are stored only as SHA-256 digests and verified in constant time. `/v1/ws` adds replay-guarded `flowbeam-hmac.<ts>.<nonce>.<sig>` tickets (`ws_nonces` table), CSWSH `Origin` validation + optional `ALLOWED_EXTENSION_IDS` pinning, HTTP `429` brute-force rate limiting (`auth_failures` table), and hardened headers (`Strict-Transport-Security`, `Content-Security-Policy`, `X-Frame-Options`, `Referrer-Policy`, `X-Content-Type-Options`).
+4. **TLS Enforcement, End-to-End Integrity & Circuit Breakers:** Clients enforce HTTPS for non-loopback Relay URLs (`INSECURE_RELAY_URL`) and verify SHA-256 digests across `PUT /v1/assets/:assetId` (HTTP `422` on mismatch) and downloads (`INTEGRITY_MISMATCH`). `Checkpoint` mode, CSPRNG jitter (`15–35s`), `5` jobs / `10m` burst caps, and the 2-strike `403` / CAPTCHA circuit breaker protect your Flow account.
+5. **PII-Stripped Telemetry & Scalable Repo Gate:** `sanitizeAccountTelemetry()` masks email-like strings into opaque aliases before leaving Chrome, and `npm run security:check` (`scripts/security-check.mjs`, `32 MB` `git log` buffer scaling past `1,000+` commits) enforces zero leaked keys, zero PII/workstation paths, and zero exfiltration APIs on every commit and CI run.
 
 See [`SECURITY.md`](./SECURITY.md) for the full threat model and vulnerability disclosure policy.
 
