@@ -21,6 +21,32 @@ import {
 
 export const ASSET_ID_PATTERN = /^[A-Za-z0-9_-]{3,80}$/;
 
+const LOOPBACK_HOSTNAMES = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
+const SHA256_HEX_PATTERN = /^[a-f0-9]{64}$/i;
+
+/**
+ * Enforces HTTPS for all remote Relay origins while permitting plain HTTP
+ * only on loopback hosts (localhost, 127.0.0.1, ::1).
+ */
+export function isAllowedRelayOriginUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
+    return false;
+  }
+  let parsed;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    return false;
+  }
+  if (parsed.protocol === 'https:') {
+    return true;
+  }
+  if (parsed.protocol === 'http:') {
+    return LOOPBACK_HOSTNAMES.has(parsed.hostname.toLowerCase());
+  }
+  return false;
+}
+
 const PLACEHOLDER_TOKENS = new Set([
   '',
   'replace-with-scoped-session-token',
@@ -156,6 +182,12 @@ export class FlowBeamClient {
       throw new FlowBeamError('FLOWBEAM_RELAY_URL protocol must be https: or http:.', {
         code: 'INVALID_RELAY_URL',
       });
+    }
+    if (!isAllowedRelayOriginUrl(this.relayUrl)) {
+      throw new FlowBeamError(
+        'FLOWBEAM_RELAY_URL must use https:// for non-loopback hosts (http:// is allowed only for localhost, 127.0.0.1, or ::1).',
+        { code: 'INSECURE_RELAY_URL' }
+      );
     }
     if (!this.#relayToken || PLACEHOLDER_TOKENS.has(this.#relayToken)) {
       throw new FlowBeamError(
@@ -391,14 +423,33 @@ export class FlowBeamClient {
       },
     });
 
+    const headerSha256 = String(res.headers.get('x-flowbeam-sha256') ?? '').trim();
+    const intentSha256 = typeof intentResult?.sha256 === 'string' ? intentResult.sha256.trim() : '';
+    const expectedSha256 = SHA256_HEX_PATTERN.test(headerSha256)
+      ? headerSha256.toLowerCase()
+      : SHA256_HEX_PATTERN.test(intentSha256)
+        ? intentSha256.toLowerCase()
+        : null;
+
+    let downloadedSha256;
     try {
       await pipeline(Readable.fromWeb(res.body), meterStream, fs.createWriteStream(tempOut));
+      downloadedSha256 = hash.digest('hex').toLowerCase();
+      if (expectedSha256 && downloadedSha256 !== expectedSha256) {
+        throw new FlowBeamError(
+          `Asset SHA-256 integrity mismatch for "${cleanAssetId}": expected ${expectedSha256}, received ${downloadedSha256}.`,
+          { code: 'INTEGRITY_MISMATCH', secrets: [this.#relayToken] }
+        );
+      }
       fs.renameSync(tempOut, resolvedOut);
     } catch (err) {
       try {
         if (fs.existsSync(tempOut)) fs.unlinkSync(tempOut);
       } catch {
         // Ignore cleanup failure.
+      }
+      if (err instanceof FlowBeamError) {
+        throw err;
       }
       throw new FlowBeamError(
         this.#redact(`Failed streaming asset "${cleanAssetId}" to disk: ${err?.message || 'stream error'}`),
@@ -413,7 +464,7 @@ export class FlowBeamClient {
       allowPaid4k: Boolean(allowPaid4k),
       outputPath: resolvedOut,
       bytes: bytesWritten,
-      sha256: hash.digest('hex'),
+      sha256: downloadedSha256,
       contentType: res.headers.get('content-type') || 'application/octet-stream',
       intentResult,
       _telemetry: intentResult?._telemetry ?? null,
