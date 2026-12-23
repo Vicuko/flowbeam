@@ -746,7 +746,14 @@ export class FlowBeamRelayDO extends DurableObject<Env> {
   private getActiveExtensionSockets(): WebSocket[] {
     return this.ctx
       .getWebSockets(EXTENSION_WS_TAG)
-      .filter((ws) => ws.readyState === WebSocket.OPEN);
+      .filter((ws) => ws.readyState === WebSocket.OPEN)
+      .sort((a, b) => {
+        const attA = (a.deserializeAttachment() as { lastSeenAtMs?: number; connectedAtMs?: number } | null) ?? {};
+        const attB = (b.deserializeAttachment() as { lastSeenAtMs?: number; connectedAtMs?: number } | null) ?? {};
+        const tsA = Number(attA.lastSeenAtMs ?? attA.connectedAtMs ?? 0);
+        const tsB = Number(attB.lastSeenAtMs ?? attB.connectedAtMs ?? 0);
+        return tsA - tsB;
+      });
   }
 
   private readCachedTelemetry(): AccountTelemetry {
@@ -1035,12 +1042,26 @@ export class FlowBeamRelayDO extends DurableObject<Env> {
       );
     }
 
+    // Close any superseded half-open sockets left behind by previous Chrome extension reloads
+    for (const prevWs of this.ctx.getWebSockets(EXTENSION_WS_TAG)) {
+      try {
+        prevWs.close(1000, "Superseded by newer extension connection");
+      } catch {
+        // Ignore already-closed socket
+      }
+    }
+
     const pair = new WebSocketPair();
     const client = pair[0];
     const server = pair[1];
+    const connectedNow = Date.now();
 
     this.ctx.acceptWebSocket(server, [EXTENSION_WS_TAG]);
-    server.serializeAttachment({ connectedAtMs: Date.now(), role: "extension" });
+    server.serializeAttachment({
+      connectedAtMs: connectedNow,
+      lastSeenAtMs: connectedNow,
+      role: "extension",
+    });
 
     const headers = new Headers();
     if (echoSubprotocol) {
@@ -1072,6 +1093,9 @@ export class FlowBeamRelayDO extends DurableObject<Env> {
     }
 
     if (!isPlainRecord(frame)) return;
+    const prevAtt = (ws.deserializeAttachment() as Record<string, unknown> | null) ?? {};
+    ws.serializeAttachment({ ...prevAtt, lastSeenAtMs: Date.now() });
+
     const frameType = String(frame.type ?? "");
 
     if (frameType === "ping") {

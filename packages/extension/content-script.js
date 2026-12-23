@@ -347,7 +347,144 @@
     return modelsLive;
   }
 
-  async function scrapeFlowStatus() {
+  let cachedRpcCredits = null;
+  let cachedRpcCreditsAtMs = 0;
+  const RPC_CREDITS_TTL_MS = 45_000;
+
+  function parseNzlxgCreditsPayload(rawText) {
+    const raw = String(rawText || '');
+    if (!raw.includes('nzlxg')) return null;
+    const cleaned = raw.replace(/^\)\]\}'\s*/, '');
+    let payloadStr = '';
+    for (const line of cleaned.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith('[')) continue;
+      try {
+        const outer = JSON.parse(trimmed);
+        if (Array.isArray(outer)) {
+          for (const item of outer) {
+            if (
+              Array.isArray(item) &&
+              item[0] === 'wrb.fr' &&
+              item[1] === 'nzlxg' &&
+              typeof item[2] === 'string'
+            ) {
+              payloadStr = item[2];
+              break;
+            }
+          }
+        }
+      } catch {
+        // Ignore non-JSON envelope line lengths
+      }
+      if (payloadStr) break;
+    }
+
+    if (!payloadStr) return null;
+    try {
+      const arr = JSON.parse(payloadStr);
+      if (!Array.isArray(arr)) return null;
+      const remaining = Number.isFinite(Number(arr[0]))
+        ? Math.max(0, Math.floor(Number(arr[0])))
+        : null;
+      if (remaining === null) return null;
+      const monthlyAllowance =
+        arr[5] != null && Number.isFinite(Number(arr[5]))
+          ? Math.max(0, Math.floor(Number(arr[5])))
+          : null;
+      const maxCap = Math.max(remaining, monthlyAllowance ?? 0);
+      let planTier = 'FREE';
+      if (maxCap >= 10_000) {
+        planTier = 'ULTRA';
+      } else if (maxCap >= 500 || Number(arr[1]) >= 4) {
+        planTier = 'PRO';
+      }
+      return { remaining, monthlyAllowance, planTier };
+    } catch {
+      return null;
+    }
+  }
+
+  function extractEphemeralWizTokensFromDom() {
+    const scripts = document.querySelectorAll('script');
+    let at = '';
+    let sid = '';
+    let bl = '';
+    for (const s of scripts) {
+      const txt = s.textContent || '';
+      if (!txt || (!txt.includes('SNlM0e') && !txt.includes('cfb2h'))) continue;
+      if (!at) {
+        const mAt = /"SNlM0e":"((?:[^"\\]|\\.)*)"/.exec(txt);
+        if (mAt) at = mAt[1];
+      }
+      if (!sid) {
+        const mSid = /"FdrFJe":"((?:[^"\\]|\\.)*)"/.exec(txt);
+        if (mSid) sid = mSid[1];
+      }
+      if (!bl) {
+        const mBl = /"cfb2h":"((?:[^"\\]|\\.)*)"/.exec(txt);
+        if (mBl) bl = mBl[1];
+      }
+      if (at && bl) break;
+    }
+    return at ? { at, sid, bl } : null;
+  }
+
+  async function fetchLiveCreditsViaSameOriginRpc(forceRefresh = false) {
+    if (
+      !forceRefresh &&
+      cachedRpcCredits &&
+      Date.now() - cachedRpcCreditsAtMs < RPC_CREDITS_TTL_MS
+    ) {
+      return cachedRpcCredits;
+    }
+    if (globalThis.location?.origin !== 'https://flow.google.com') {
+      return null;
+    }
+    const tokens = extractEphemeralWizTokensFromDom();
+    if (!tokens) {
+      return null;
+    }
+    try {
+      const params = new URLSearchParams({
+        rpcids: 'nzlxg',
+        'source-path': globalThis.location.pathname || '/',
+        rt: 'c',
+      });
+      if (tokens.sid) params.set('f.sid', tokens.sid);
+      if (tokens.bl) params.set('bl', tokens.bl);
+
+      const body = new URLSearchParams({
+        'f.req': JSON.stringify([[['nzlxg', '[]', null, 'generic']]]),
+        at: tokens.at,
+      });
+
+      const resp = await fetch(
+        `/_/AiSandboxAngularFrontend/data/batchexecute?${params.toString()}`,
+        {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: {
+            'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
+            'X-Same-Domain': '1',
+          },
+          body: body.toString(),
+        }
+      );
+      if (!resp.ok) return null;
+      const rawText = await resp.text();
+      const parsed = parseNzlxgCreditsPayload(rawText);
+      if (parsed) {
+        cachedRpcCredits = parsed;
+        cachedRpcCreditsAtMs = Date.now();
+      }
+      return parsed;
+    } catch {
+      return null;
+    }
+  }
+
+  async function scrapeFlowStatus(options = {}) {
     await nextAnimationFrame();
 
     if (detectChallengeInDom()) {
@@ -372,13 +509,31 @@
       };
     }
 
-    const { accountAlias, planTier } = extractAccountAndTier();
-    const flowCredits = extractFlowCredits();
+    const domAccount = extractAccountAndTier();
+    const domCredits = extractFlowCredits();
     const modelsLive = extractLiveModels();
+
+    let planTier = domAccount.planTier;
+    let flowCredits = domCredits;
+
+    if (flowCredits.remaining === null || planTier === 'UNKNOWN' || options.forceRefreshCredits) {
+      const rpcCredits = await fetchLiveCreditsViaSameOriginRpc(Boolean(options.forceRefreshCredits));
+      if (rpcCredits) {
+        if (flowCredits.remaining === null || options.forceRefreshCredits) {
+          flowCredits = {
+            remaining: rpcCredits.remaining,
+            monthlyAllowance: rpcCredits.monthlyAllowance ?? flowCredits.monthlyAllowance,
+          };
+        }
+        if (planTier === 'UNKNOWN' && rpcCredits.planTier) {
+          planTier = rpcCredits.planTier;
+        }
+      }
+    }
 
     return {
       tabState: 'connected',
-      accountAlias,
+      accountAlias: domAccount.accountAlias,
       planTier,
       flowCredits,
       modelsLive,
@@ -401,9 +556,12 @@
         toggle.closest('label')?.textContent ||
         toggle.textContent ||
         ''
-      ).toLowerCase();
+      )
+        .replace(/\s+/g, ' ')
+        .trim()
+        .toLowerCase();
 
-      if (label.includes('flow agent')) {
+      if (label.includes('flow agent') || /(?:^|\s)agent$/.test(label)) {
         const isChecked =
           toggle.getAttribute('aria-checked') === 'true' ||
           toggle.getAttribute('aria-pressed') === 'true' ||
@@ -571,10 +729,12 @@
     await clickRadioMatching((r) => /^\s*x1\s*$/i.test(r.textContent || ''));
 
     // 4. Model dropdown inside settings overlay
-    const modelDropdownBtn = Array.from(pane.querySelectorAll('button')).find((b) => {
-      const icons = Array.from(b.querySelectorAll('mat-icon')).map((i) => (i.textContent || '').trim());
-      return icons.includes('arrow_drop_down');
-    });
+    const modelDropdownBtn =
+      pane.querySelector('button[aria-label="Select model family" i]') ||
+      Array.from(pane.querySelectorAll('button')).find((b) => {
+        const icons = Array.from(b.querySelectorAll('mat-icon')).map((i) => (i.textContent || '').trim());
+        return icons.includes('arrow_drop_down');
+      });
 
     if (modelDropdownBtn && intent.model) {
       const cleanModelLabel = (str) =>
@@ -869,7 +1029,9 @@
   }
 
   function findGenerateButton() {
-    const explicit = document.querySelector('button[data-flow-generate], button[data-testid*="generate" i]');
+    const explicit = document.querySelector(
+      'button[data-flow-generate], button[data-testid*="generate" i], button.generate-icon-button, button[aria-label="Start generation" i]'
+    );
     if (explicit && !explicit.disabled && explicit.getAttribute('aria-disabled') !== 'true') {
       return explicit;
     }
@@ -886,7 +1048,12 @@
       }
 
       const label = (btn.textContent || btn.getAttribute('aria-label') || '').trim().toLowerCase();
-      if (label === 'generate' || label.startsWith('generate ') || label.includes('create video')) {
+      if (
+        label === 'generate' ||
+        label === 'start generation' ||
+        label.startsWith('generate ') ||
+        label.includes('create video')
+      ) {
         return btn;
       }
     }
@@ -896,7 +1063,7 @@
   async function scrapeAssetCards(limit = 20) {
     const explicitCards = Array.from(
       document.querySelectorAll(
-        '[data-asset-id], [data-flow-asset-id], [data-media-id], [data-flowbeam-asset-id], article[data-id], [data-testid*="asset-card" i], main figure'
+        'flow-grid-tile-container, [data-asset-id], [data-flow-asset-id], [data-media-id], [data-flowbeam-asset-id], article[data-id], [data-testid*="asset-card" i], main figure'
       )
     );
 
@@ -1038,7 +1205,7 @@
       const currentAssets = await scrapeAssetCards(40);
       const created = currentAssets.find((a) => !knownIds.has(a.assetId) && a.hasMediaSource);
       if (created) {
-        const afterStatus = await scrapeFlowStatus();
+        const afterStatus = await scrapeFlowStatus({ forceRefreshCredits: true });
         const creditsAfter = afterStatus.flowCredits.remaining;
         const measuredDelta =
           creditsBefore !== null && creditsAfter !== null && creditsBefore >= creditsAfter
