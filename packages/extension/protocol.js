@@ -42,7 +42,9 @@ export function sanitizeAccountTelemetry(raw = {}) {
     ? `ACCT-${aliasRaw.split('@')[0].slice(0, 3).toUpperCase()}`
     : aliasRaw.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 24) || 'FLOW-USER';
 
-  const tier = ['FREE', 'PRO', 'ULTRA', 'UNKNOWN'].includes(String(raw.planTier || '').toUpperCase())
+  const tier = ['FREE', 'PLUS', 'PRO', 'ULTRA', 'UNKNOWN'].includes(
+    String(raw.planTier || '').toUpperCase()
+  )
     ? String(raw.planTier).toUpperCase()
     : 'UNKNOWN';
 
@@ -65,6 +67,8 @@ export function sanitizeAccountTelemetry(raw = {}) {
     }
   }
 
+  const aiCredits = toSafeInt(raw.flowCredits?.aiCredits, null);
+
   return {
     protocolVersion: PROTOCOL_VERSION,
     updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : new Date().toISOString(),
@@ -74,6 +78,7 @@ export function sanitizeAccountTelemetry(raw = {}) {
     flowCredits: {
       remaining: toSafeInt(raw.flowCredits?.remaining, null),
       monthlyAllowance: toSafeInt(raw.flowCredits?.monthlyAllowance, null),
+      ...(aiCredits !== null ? { aiCredits } : {}),
       lastJobDelta: Number.isFinite(Number(raw.flowCredits?.lastJobDelta))
         ? Math.trunc(Number(raw.flowCredits.lastJobDelta))
         : 0,

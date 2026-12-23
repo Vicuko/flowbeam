@@ -351,6 +351,25 @@
   let cachedRpcCreditsAtMs = 0;
   const RPC_CREDITS_TTL_MS = 45_000;
 
+  const TWO_POOL_FLOW_SKUS = new Set([1, 2, 3, 8, 9, 10]);
+
+  function toOptionalNonNegativeInt(val) {
+    if (val === null || val === undefined || val === '' || typeof val === 'boolean') {
+      return null;
+    }
+    const n = Number(val);
+    return Number.isFinite(n) ? Math.max(0, Math.floor(n)) : null;
+  }
+
+  function mapFlowSkuToPlanTier(sku, paygateTier, flowRemaining) {
+    if (sku === 1) return 'PLUS';
+    if (sku === 2 || sku === 5 || sku === 6) return 'PRO';
+    if (sku === 3 || sku === 7 || sku === 9 || sku === 10) return 'ULTRA';
+    if ((flowRemaining ?? 0) >= 10_000 || paygateTier === 2) return 'ULTRA';
+    if ((flowRemaining ?? 0) >= 500 || paygateTier === 1 || paygateTier === 8) return 'PRO';
+    return 'FREE';
+  }
+
   function parseNzlxgCreditsPayload(rawText) {
     const raw = String(rawText || '');
     if (!raw.includes('nzlxg')) return null;
@@ -382,24 +401,44 @@
 
     if (!payloadStr) return null;
     try {
+      // GetCreditsResponse (`nzlxg`) JSPB wire layout:
+      //   arr[0] (field 1): totalCombinedCredits (`subscriptionCredits + topUpCredits`)
+      //   arr[1] (field 2): userPaygateTier
+      //   arr[2] (field 3): sku (`1`=PLUS, `2|5|6`=PRO, `3|7|9|10`=ULTRA)
+      //   arr[4] (field 5): topUpCredits (separate Google One AI Credits backup pool)
+      //   arr[5] (field 6): subscriptionCredits (dedicated Google Flow Credits: monthly + 50 daily)
       const arr = JSON.parse(payloadStr);
       if (!Array.isArray(arr)) return null;
-      const remaining = Number.isFinite(Number(arr[0]))
-        ? Math.max(0, Math.floor(Number(arr[0])))
-        : null;
-      if (remaining === null) return null;
-      const monthlyAllowance =
-        arr[5] != null && Number.isFinite(Number(arr[5]))
-          ? Math.max(0, Math.floor(Number(arr[5])))
-          : null;
-      const maxCap = Math.max(remaining, monthlyAllowance ?? 0);
-      let planTier = 'FREE';
-      if (maxCap >= 10_000) {
-        planTier = 'ULTRA';
-      } else if (maxCap >= 500 || Number(arr[1]) >= 4) {
-        planTier = 'PRO';
+
+      const totalCombined = toOptionalNonNegativeInt(arr[0]);
+      const paygateTier = toOptionalNonNegativeInt(arr[1]);
+      const sku = toOptionalNonNegativeInt(arr[2]);
+      const topUpAiCredits = toOptionalNonNegativeInt(arr[4]);
+      const subscriptionFlowCredits = toOptionalNonNegativeInt(arr[5]);
+
+      const isTwoPoolSku =
+        (sku !== null && TWO_POOL_FLOW_SKUS.has(sku)) || subscriptionFlowCredits !== null;
+
+      let remaining = null;
+      let aiCredits = null;
+      if (isTwoPoolSku) {
+        if (subscriptionFlowCredits !== null) {
+          remaining = subscriptionFlowCredits;
+        } else if (totalCombined !== null) {
+          remaining = Math.max(0, totalCombined - (topUpAiCredits ?? 0));
+        }
+        aiCredits =
+          topUpAiCredits ??
+          (totalCombined !== null && subscriptionFlowCredits !== null
+            ? Math.max(0, totalCombined - subscriptionFlowCredits)
+            : null);
+      } else {
+        remaining = totalCombined;
       }
-      return { remaining, monthlyAllowance, planTier };
+
+      if (remaining === null) return null;
+      const planTier = mapFlowSkuToPlanTier(sku, paygateTier, remaining);
+      return { remaining, monthlyAllowance: null, aiCredits, planTier };
     } catch {
       return null;
     }
@@ -516,18 +555,17 @@
     let planTier = domAccount.planTier;
     let flowCredits = domCredits;
 
-    if (flowCredits.remaining === null || planTier === 'UNKNOWN' || options.forceRefreshCredits) {
-      const rpcCredits = await fetchLiveCreditsViaSameOriginRpc(Boolean(options.forceRefreshCredits));
-      if (rpcCredits) {
-        if (flowCredits.remaining === null || options.forceRefreshCredits) {
-          flowCredits = {
-            remaining: rpcCredits.remaining,
-            monthlyAllowance: rpcCredits.monthlyAllowance ?? flowCredits.monthlyAllowance,
-          };
-        }
-        if (planTier === 'UNKNOWN' && rpcCredits.planTier) {
-          planTier = rpcCredits.planTier;
-        }
+    const rpcCredits = await fetchLiveCreditsViaSameOriginRpc(Boolean(options.forceRefreshCredits));
+    if (rpcCredits) {
+      flowCredits = {
+        remaining: rpcCredits.remaining,
+        monthlyAllowance: rpcCredits.monthlyAllowance,
+        ...(rpcCredits.aiCredits !== null && rpcCredits.aiCredits !== undefined
+          ? { aiCredits: rpcCredits.aiCredits }
+          : {}),
+      };
+      if (rpcCredits.planTier) {
+        planTier = rpcCredits.planTier;
       }
     }
 

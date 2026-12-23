@@ -158,6 +158,37 @@ describe('FlowBeam Shared Zero-Trust Protocol (src/protocol.mjs)', () => {
       assert.equal(snapshot.health.burst10mCount, 0);
       assert.equal(snapshot.health.strikes403, 0);
     });
+
+    it('preserves separated Google One AI Credits without inflating dedicated Flow Credits', () => {
+      const snapshot = sanitizeAccountTelemetry({
+        accountAlias: 'ACCT-VIC',
+        planTier: 'ultra',
+        autonomyMode: 'auto',
+        flowCredits: {
+          remaining: 25050,
+          monthlyAllowance: null,
+          aiCredits: 1075,
+          lastJobDelta: 0,
+        },
+        health: { tabState: 'connected' },
+      });
+
+      assert.equal(snapshot.planTier, 'ULTRA');
+      assert.deepEqual(snapshot.flowCredits, {
+        remaining: 25050,
+        monthlyAllowance: null,
+        aiCredits: 1075,
+        lastJobDelta: 0,
+      });
+
+      const plusSnapshot = sanitizeAccountTelemetry({
+        accountAlias: 'ACCT-PLS',
+        planTier: 'plus',
+        flowCredits: { remaining: 250, monthlyAllowance: null },
+      });
+      assert.equal(plusSnapshot.planTier, 'PLUS');
+      assert.equal(Object.hasOwn(plusSnapshot.flowCredits, 'aiCredits'), false);
+    });
   });
 
   describe('validateAgentIntent', () => {

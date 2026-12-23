@@ -390,20 +390,24 @@ async function buildMergedTelemetry(rawTabStatus = null) {
     prev.flowCredits &&
     !(prev.flowCredits.remaining === 0 && !prev.flowCredits.monthlyAllowance);
 
+  const liveHasCredits =
+    liveTab.flowCredits &&
+    liveTab.flowCredits.remaining !== null &&
+    liveTab.flowCredits.remaining !== undefined;
+  const fallbackCredits = hasValidPrevCredits ? prev.flowCredits : null;
+  const activeCreditsSource = liveHasCredits ? liveTab.flowCredits : fallbackCredits;
+
   const sanitized = sanitizeAccountTelemetry({
     updatedAt: new Date().toISOString(),
     accountAlias: config.accountAliasOverride || liveTab.accountAlias || prev.accountAlias || 'FLOW-USER',
     planTier: liveTab.planTier || prev.planTier || 'UNKNOWN',
     autonomyMode: config.autonomyMode,
     flowCredits: {
-      remaining:
-        liveTab.flowCredits?.remaining ??
-        (hasValidPrevCredits ? prev.flowCredits?.remaining : null) ??
-        null,
-      monthlyAllowance:
-        liveTab.flowCredits?.monthlyAllowance ??
-        (hasValidPrevCredits ? prev.flowCredits?.monthlyAllowance : null) ??
-        null,
+      remaining: activeCreditsSource?.remaining ?? null,
+      monthlyAllowance: activeCreditsSource?.monthlyAllowance ?? null,
+      ...(activeCreditsSource?.aiCredits !== null && activeCreditsSource?.aiCredits !== undefined
+        ? { aiCredits: activeCreditsSource.aiCredits }
+        : {}),
       lastJobDelta: ledger.lastJobDelta,
     },
     sessionBudget: {

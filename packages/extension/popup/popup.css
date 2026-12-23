@@ -270,6 +270,14 @@ body {
   font-variant-numeric: tabular-nums;
 }
 
+.metric-sub {
+  display: block;
+  margin-top: 1px;
+  font-size: 10px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
 .alert-banner {
   margin-top: 8px;
   padding: 8px 9px;

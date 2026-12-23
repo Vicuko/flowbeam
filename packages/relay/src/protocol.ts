@@ -61,7 +61,7 @@ export type TabHealthState =
   | "captcha_paused"
   | "circuit_open";
 
-export type PlanTier = "FREE" | "PRO" | "ULTRA" | "UNKNOWN";
+export type PlanTier = "FREE" | "PLUS" | "PRO" | "ULTRA" | "UNKNOWN";
 
 export interface AccountTelemetry {
   protocolVersion: string;
@@ -72,6 +72,7 @@ export interface AccountTelemetry {
   flowCredits: {
     remaining: number | null;
     monthlyAllowance: number | null;
+    aiCredits?: number;
     lastJobDelta: number;
   };
   sessionBudget: {
@@ -376,7 +377,11 @@ export function sanitizeAccountTelemetry(rawInput: unknown = {}): AccountTelemet
 
   const tierUpper = String(raw.planTier ?? "").toUpperCase();
   const planTier: PlanTier =
-    tierUpper === "FREE" || tierUpper === "PRO" || tierUpper === "ULTRA" || tierUpper === "UNKNOWN"
+    tierUpper === "FREE" ||
+    tierUpper === "PLUS" ||
+    tierUpper === "PRO" ||
+    tierUpper === "ULTRA" ||
+    tierUpper === "UNKNOWN"
       ? tierUpper
       : "UNKNOWN";
 
@@ -424,6 +429,7 @@ export function sanitizeAccountTelemetry(rawInput: unknown = {}): AccountTelemet
       : "offline";
 
   const deltaNum = Number(flowCreditsRaw.lastJobDelta);
+  const aiCredits = toSafeNonNegativeInt(flowCreditsRaw.aiCredits, null);
 
   return {
     protocolVersion: PROTOCOL_VERSION,
@@ -434,6 +440,7 @@ export function sanitizeAccountTelemetry(rawInput: unknown = {}): AccountTelemet
     flowCredits: {
       remaining: toSafeNonNegativeInt(flowCreditsRaw.remaining, null),
       monthlyAllowance: toSafeNonNegativeInt(flowCreditsRaw.monthlyAllowance, null),
+      ...(aiCredits !== null ? { aiCredits } : {}),
       lastJobDelta: Number.isFinite(deltaNum) ? Math.trunc(deltaNum) : 0,
     },
     sessionBudget: {

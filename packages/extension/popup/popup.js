@@ -157,6 +157,7 @@ const els = {
   wsBadge: document.getElementById('ws-badge'),
   metricAccount: document.getElementById('metric-account'),
   metricCredits: document.getElementById('metric-credits'),
+  metricAiCredits: document.getElementById('metric-ai-credits'),
   metricDaily: document.getElementById('metric-daily'),
   metricHealth: document.getElementById('metric-health'),
   circuitBanner: document.getElementById('circuit-banner'),
@@ -257,6 +258,7 @@ function renderPopupState(state) {
 
   const rem = telemetry?.flowCredits?.remaining;
   const allow = telemetry?.flowCredits?.monthlyAllowance;
+  const aiCr = telemetry?.flowCredits?.aiCredits;
   els.metricCredits.textContent =
     rem === null || rem === undefined
       ? tabState === 'connected'
@@ -265,6 +267,16 @@ function renderPopupState(state) {
       : allow
         ? `${rem.toLocaleString()} / ${allow.toLocaleString()}`
         : `${rem.toLocaleString()} cr`;
+
+  if (els.metricAiCredits) {
+    if (typeof aiCr === 'number' && aiCr > 0 && rem !== null && rem !== undefined) {
+      els.metricAiCredits.textContent = `Excl. ${aiCr.toLocaleString()} AI cr`;
+      els.metricAiCredits.hidden = false;
+    } else {
+      els.metricAiCredits.textContent = '';
+      els.metricAiCredits.hidden = true;
+    }
+  }
 
   const dailySpent = telemetry?.dailyBudget?.spent ?? 0;
   const dailyLimit = telemetry?.dailyBudget?.limit ?? config?.dailyCreditLimit ?? 500;
