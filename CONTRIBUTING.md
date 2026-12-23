@@ -113,6 +113,7 @@ npx tsc --noEmit
 ## Pull Request Checklist
 
 - [ ] `npm run security:check` passes with `[SECURITY OK]`.
-- [ ] `npm test` passes with 0 failures on Node.js `>= 22`.
+- [ ] `npm test` passes with 0 failures on Node.js `>= 22` (including `tests/attack-vectors.test.mjs`).
+- [ ] `npm run extension:pack` passes with `[PACK OK]`.
 - [ ] `npx tsc --noEmit` passes inside `packages/relay`.
 - [ ] Any protocol or CLI flag additions update `src/protocol.mjs`, unit tests in `tests/`, `README.md`, and `docs/ARCHITECTURE.md` together.
