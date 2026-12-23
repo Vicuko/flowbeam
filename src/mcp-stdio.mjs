@@ -9,6 +9,7 @@
  *  - Embeds both human-readable summary and structured JSON with `_telemetry` in every tool call result.
  */
 
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
@@ -16,6 +17,7 @@ import { fileURLToPath } from 'node:url';
 
 import {
   FlowBeamClient,
+  FlowBeamError,
   formatStatusBanner,
   getZeroCreditModels,
   redactSecrets,
@@ -30,6 +32,170 @@ import {
 
 export const MCP_PROTOCOL_VERSION = '2025-03-26';
 export const STATUS_RESOURCE_URI = 'flow://account/status';
+export const MAX_MCP_STDIO_LINE_BYTES = 131_072; // 128 KB
+export const MAX_MCP_JSONRPC_BATCH = 20;
+export const ALLOWED_MCP_OUTPUT_EXTENSIONS = Object.freeze([
+  '.mp4',
+  '.webm',
+  '.gif',
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.webp',
+  '.bin',
+]);
+
+const ALLOWED_MCP_OUTPUT_EXT_SET = new Set(ALLOWED_MCP_OUTPUT_EXTENSIONS);
+
+function unsafeOutputPathError(message) {
+  return new FlowBeamError(message, { code: 'UNSAFE_OUTPUT_PATH', statusCode: 400 });
+}
+
+function canonicalizeWithNearestAncestor(absPath) {
+  const normalized = path.resolve(absPath);
+  const missingSegments = [];
+  let cursor = normalized;
+
+  while (true) {
+    try {
+      const realCursor = fs.realpathSync(cursor);
+      return missingSegments.length > 0
+        ? path.join(realCursor, ...missingSegments.reverse())
+        : realCursor;
+    } catch (err) {
+      if (err && (err.code === 'ENOENT' || err.code === 'ENOTDIR')) {
+        // Reject dangling symlinks so writes cannot follow a broken link outside allowed roots.
+        try {
+          if (fs.lstatSync(cursor).isSymbolicLink()) {
+            throw unsafeOutputPathError('outputPath must not reference a dangling symbolic link.');
+          }
+        } catch (lstatErr) {
+          if (lstatErr instanceof FlowBeamError) {
+            throw lstatErr;
+          }
+        }
+        const parent = path.dirname(cursor);
+        if (parent === cursor) {
+          return normalized;
+        }
+        missingSegments.push(path.basename(cursor));
+        cursor = parent;
+        continue;
+      }
+      throw unsafeOutputPathError(
+        `Cannot safely resolve outputPath: ${err?.message || 'filesystem error'}`
+      );
+    }
+  }
+}
+
+function resolveAllowedMcpRoots(env, cwd) {
+  const roots = [fs.realpathSync(os.tmpdir())];
+
+  const resolvedCwd = path.resolve(cwd);
+  roots.push(
+    fs.existsSync(resolvedCwd) ? fs.realpathSync(resolvedCwd) : canonicalizeWithNearestAncestor(resolvedCwd)
+  );
+
+  const customDir = typeof env?.FLOWBEAM_DOWNLOAD_DIR === 'string'
+    ? env.FLOWBEAM_DOWNLOAD_DIR.trim()
+    : '';
+  if (customDir) {
+    const resolvedCustom = path.resolve(customDir);
+    roots.push(
+      fs.existsSync(resolvedCustom)
+        ? fs.realpathSync(resolvedCustom)
+        : canonicalizeWithNearestAncestor(resolvedCustom)
+    );
+  }
+
+  return [...new Set(roots)];
+}
+
+function isStrictlyInsideRoot(targetPath, rootPath) {
+  const rel = path.relative(rootPath, targetPath);
+  return Boolean(rel && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+}
+
+function hasForbiddenDotSegment(segments) {
+  return segments.some((seg) => seg === '..' || /^\.[^/\\]+/.test(seg));
+}
+
+/**
+ * Confines MCP `flow_download_asset` output paths to safe media extensions inside
+ * os.tmpdir(), cwd, or FLOWBEAM_DOWNLOAD_DIR while blocking traversal, hidden
+ * dot-segments, and symlink escapes.
+ */
+export function resolveSafeMcpOutputPath(
+  requestedPath,
+  { safeIdHint = 'asset', extHint = '.mp4', env = process.env, cwd = process.cwd() } = {}
+) {
+  const allowedRoots = resolveAllowedMcpRoots(env, cwd);
+  const canonicalTmp = allowedRoots[0];
+
+  if (
+    requestedPath === undefined ||
+    requestedPath === null ||
+    (typeof requestedPath === 'string' && !requestedPath.trim())
+  ) {
+    const cleanId = String(safeIdHint ?? 'asset').replace(/[^A-Za-z0-9_-]/g, '') || 'asset';
+    const normalizedHint = String(extHint ?? '.mp4').toLowerCase();
+    const cleanExt = ALLOWED_MCP_OUTPUT_EXT_SET.has(normalizedHint) ? normalizedHint : '.mp4';
+    return path.join(canonicalTmp, `flowbeam-${cleanId}${cleanExt}`);
+  }
+
+  if (typeof requestedPath !== 'string') {
+    throw unsafeOutputPathError('outputPath must be a string.');
+  }
+
+  const raw = requestedPath.trim();
+  if (raw.includes('\0')) {
+    throw unsafeOutputPathError('outputPath must not contain null bytes.');
+  }
+  if (raw.endsWith('/') || raw.endsWith('\\')) {
+    throw unsafeOutputPathError('outputPath must refer to a file, not a directory.');
+  }
+
+  const rawSegments = raw.split(/[/\\]+/).filter(Boolean);
+  if (rawSegments.length === 0 || hasForbiddenDotSegment(rawSegments)) {
+    throw unsafeOutputPathError(
+      'outputPath must not contain parent traversal ("..") or hidden dot-segments.'
+    );
+  }
+
+  const rawExt = path.extname(raw).toLowerCase();
+  if (!ALLOWED_MCP_OUTPUT_EXT_SET.has(rawExt)) {
+    throw unsafeOutputPathError(
+      `Unsupported outputPath extension "${rawExt || '(none)'}". Allowed: ${ALLOWED_MCP_OUTPUT_EXTENSIONS.join(', ')}.`
+    );
+  }
+
+  const resolvedBase = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(cwd, raw);
+  const canonicalTarget = canonicalizeWithNearestAncestor(resolvedBase);
+
+  const canonicalExt = path.extname(canonicalTarget).toLowerCase();
+  if (!ALLOWED_MCP_OUTPUT_EXT_SET.has(canonicalExt)) {
+    throw unsafeOutputPathError(
+      `Resolved outputPath extension "${canonicalExt || '(none)'}" is not allowed.`
+    );
+  }
+
+  const insideCleanRoot = allowedRoots.some((root) => {
+    if (!isStrictlyInsideRoot(canonicalTarget, root)) {
+      return false;
+    }
+    const relSegments = path.relative(root, canonicalTarget).split(/[/\\]+/).filter(Boolean);
+    return !hasForbiddenDotSegment(relSegments);
+  });
+
+  if (!insideCleanRoot) {
+    throw unsafeOutputPathError(
+      'outputPath must resolve strictly inside os.tmpdir(), the current working directory, or FLOWBEAM_DOWNLOAD_DIR.'
+    );
+  }
+
+  return canonicalTarget;
+}
 
 export const FLOWBEAM_MCP_TOOLS = Object.freeze([
   {
@@ -342,9 +508,10 @@ async function executeMcpTool(client, toolName, rawArgs = {}) {
     if (toolName === 'flow_download_asset') {
       const safeIdHint = String(args.assetId ?? 'asset').replace(/[^A-Za-z0-9_-]/g, '') || 'asset';
       const extHint = args.exportTier === '270p_gif' ? '.gif' : '.mp4';
-      const targetPath = typeof args.outputPath === 'string' && args.outputPath.trim()
-        ? args.outputPath.trim()
-        : path.join(os.tmpdir(), `flowbeam-${safeIdHint}${extHint}`);
+      const targetPath = resolveSafeMcpOutputPath(args.outputPath, {
+        safeIdHint,
+        extHint,
+      });
 
       const result = await client.downloadAsset({
         assetId: args.assetId,
@@ -547,6 +714,15 @@ export function startMcpStdioServer(options = {}) {
 
     queue = queue
       .then(async () => {
+        if (Buffer.byteLength(rawLine, 'utf8') > MAX_MCP_STDIO_LINE_BYTES) {
+          writeError(
+            null,
+            -32600,
+            `Invalid Request: JSON-RPC frame exceeds ${MAX_MCP_STDIO_LINE_BYTES} byte limit.`
+          );
+          return;
+        }
+
         let parsed;
         try {
           parsed = JSON.parse(trimmed);
@@ -558,6 +734,14 @@ export function startMcpStdioServer(options = {}) {
         if (Array.isArray(parsed)) {
           if (parsed.length === 0) {
             writeError(null, -32600, 'Invalid Request: empty batch.');
+            return;
+          }
+          if (parsed.length > MAX_MCP_JSONRPC_BATCH) {
+            writeError(
+              null,
+              -32600,
+              `Invalid Request: batch size exceeds maximum of ${MAX_MCP_JSONRPC_BATCH}.`
+            );
             return;
           }
           for (const item of parsed) {
