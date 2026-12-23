@@ -57,7 +57,8 @@ Call `flow_generate` with an explicit integer `maxCredits` ceiling:
 Call `flow_download_asset` (or `npx flowbeam download <assetId> --out ./output.mp4`):
 - Default to `exportTier: "1080p_upscaled"` (`0` extra Flow credits).
 - `exportTier: "4k_upscaled_paid"` costs `50` Flow credits and is rejected by protocol validation unless `allowPaid4k: true` is passed after explicit user approval.
-- Verify the returned byte count and `sha256` digest match expectations.
+- Output paths are sandboxed to `cwd`, `os.tmpdir()`, or optional `FLOWBEAM_DOWNLOAD_DIR` with allowlisted media extensions (`UNSAFE_OUTPUT_PATH` on violations).
+- Streamed downloads verify SHA-256 automatically against `X-FlowBeam-Sha256` or intent metadata, discarding temporary files and throwing `INTEGRITY_MISMATCH` on mismatch; confirm the returned byte count and `sha256` digest match expectations.
 
 ## 3. Handling Circuit Breakers, Login & CAPTCHA States
 
