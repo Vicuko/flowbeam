@@ -105,6 +105,20 @@
   box-sizing: border-box;
 }
 
+[hidden] {
+  display: none !important;
+}
+
+.status-feedback {
+  margin-top: 8px;
+  font-weight: 600;
+  color: var(--ok-color);
+}
+
+.status-feedback[data-tone="warn"] {
+  color: var(--danger-color);
+}
+
 body {
   margin: 0;
   width: 380px;

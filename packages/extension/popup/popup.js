@@ -162,6 +162,7 @@ const els = {
   circuitBanner: document.getElementById('circuit-banner'),
   circuitReason: document.getElementById('circuit-reason'),
   resetCircuitBtn: document.getElementById('reset-circuit-btn'),
+  telemetryFeedback: document.getElementById('telemetry-feedback'),
   checkpointCard: document.getElementById('checkpoint-card'),
   checkpointCount: document.getElementById('checkpoint-count'),
   checkpointList: document.getElementById('checkpoint-list'),
@@ -181,6 +182,7 @@ const els = {
 };
 
 let lastMintedRawToken = '';
+let telemetryFeedbackTimer = null;
 
 const TAB_STATE_LABELS = Object.freeze({
   connected: 'Flow Connected',
@@ -339,9 +341,38 @@ els.modeAutoBtn.addEventListener('click', async () => {
   await loadState();
 });
 
+function showTelemetryFeedback(message, tone = 'ok') {
+  if (!els.telemetryFeedback) return;
+  clearTimeout(telemetryFeedbackTimer);
+  els.telemetryFeedback.dataset.tone = tone;
+  els.telemetryFeedback.textContent = message;
+  els.telemetryFeedback.hidden = false;
+  telemetryFeedbackTimer = setTimeout(() => {
+    els.telemetryFeedback.hidden = true;
+    els.telemetryFeedback.textContent = '';
+  }, 4_500);
+}
+
 els.resetCircuitBtn.addEventListener('click', async () => {
-  await chrome.runtime.sendMessage({ type: 'RESET_CIRCUIT_BREAKER' });
-  await loadState();
+  els.resetCircuitBtn.disabled = true;
+  els.resetCircuitBtn.textContent = 'Resetting…';
+  try {
+    const res = await chrome.runtime.sendMessage({ type: 'RESET_CIRCUIT_BREAKER' });
+    await loadState();
+    const nextState = res?.telemetry?.health?.tabState || els.tabStatusPill.dataset.state;
+    if (nextState === 'connected') {
+      showTelemetryFeedback('Circuit reset — Flow Connected & ready.', 'ok');
+    } else if (nextState === 'captcha_paused') {
+      showTelemetryFeedback('Still paused: complete visible verification on Flow tab first.', 'warn');
+    } else if (nextState === 'offline') {
+      showTelemetryFeedback('Circuit reset — open https://flow.google.com/ in Chrome.', 'warn');
+    } else {
+      showTelemetryFeedback(`Circuit reset (${TAB_STATE_LABELS[nextState] || nextState}).`, 'ok');
+    }
+  } finally {
+    els.resetCircuitBtn.disabled = false;
+    els.resetCircuitBtn.textContent = 'Reset Circuit';
+  }
 });
 
 els.relayConfigForm.addEventListener('submit', async (event) => {

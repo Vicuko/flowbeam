@@ -132,9 +132,20 @@ export async function mintWsHmacSubprotocol(adminSecret, nowMs = Date.now()) {
 
 // Runtime-only handle for the active WebSocket transport and pending checkpoint resolvers.
 // Durable truth always lives in `chrome.storage.local` and `chrome.storage.session`.
+const WS_KEEPALIVE_INTERVAL_MS = 20_000; // < 30s Chrome MV3 SW idle limit
+const WS_PONG_TIMEOUT_MS = 15_000;
 let activeSocket = null;
 let socketConnecting = false;
+let activeKeepaliveTimer = null;
+let lastPongAtMs = 0;
 const checkpointResolvers = new Map();
+
+function clearWsKeepalive() {
+  if (activeKeepaliveTimer !== null) {
+    clearInterval(activeKeepaliveTimer);
+    activeKeepaliveTimer = null;
+  }
+}
 
 function getUtcDateString() {
   return new Date().toISOString().slice(0, 10);
@@ -265,8 +276,10 @@ async function resetCircuitBreaker() {
     circuitOpenReason: '',
   };
   await chrome.storage.local.set({ flowbeamSafety: updated });
-  await refreshAndPublishTelemetry();
-  return updated;
+  await chrome.storage.local.remove('flowbeamTelemetry');
+  await ensureRelayWebSocket();
+  const telemetry = await refreshAndPublishTelemetry();
+  return { safety: updated, telemetry };
 }
 
 async function updateBadgeForState(telemetry, checkpointCount = 0) {
@@ -373,15 +386,24 @@ async function buildMergedTelemetry(rawTabStatus = null) {
     ? Math.max(0, Math.floor((Date.parse(sessionMeta.expiresAt) - Date.now()) / 1_000))
     : 0;
 
+  const hasValidPrevCredits =
+    prev.flowCredits &&
+    !(prev.flowCredits.remaining === 0 && !prev.flowCredits.monthlyAllowance);
+
   const sanitized = sanitizeAccountTelemetry({
     updatedAt: new Date().toISOString(),
     accountAlias: config.accountAliasOverride || liveTab.accountAlias || prev.accountAlias || 'FLOW-USER',
     planTier: liveTab.planTier || prev.planTier || 'UNKNOWN',
     autonomyMode: config.autonomyMode,
     flowCredits: {
-      remaining: liveTab.flowCredits?.remaining ?? prev.flowCredits?.remaining ?? null,
+      remaining:
+        liveTab.flowCredits?.remaining ??
+        (hasValidPrevCredits ? prev.flowCredits?.remaining : null) ??
+        null,
       monthlyAllowance:
-        liveTab.flowCredits?.monthlyAllowance ?? prev.flowCredits?.monthlyAllowance ?? null,
+        liveTab.flowCredits?.monthlyAllowance ??
+        (hasValidPrevCredits ? prev.flowCredits?.monthlyAllowance : null) ??
+        null,
       lastJobDelta: ledger.lastJobDelta,
     },
     sessionBudget: {
@@ -736,6 +758,7 @@ async function setWsMeta(patch) {
 
 async function ensureRelayWebSocket(forceReconnect = false) {
   if (forceReconnect && activeSocket) {
+    clearWsKeepalive();
     try {
       activeSocket.close(1000, 'Config updated');
     } catch {
@@ -758,6 +781,7 @@ async function ensureRelayWebSocket(forceReconnect = false) {
   const config = await getConfig();
   const endpoints = normalizeRelayEndpoints(config.relayUrl);
   if (!endpoints || !config.adminSecret) {
+    clearWsKeepalive();
     await setWsMeta({ state: 'unconfigured', lastError: '' });
     return { ok: false, state: 'unconfigured' };
   }
@@ -773,16 +797,42 @@ async function ensureRelayWebSocket(forceReconnect = false) {
 
     ws.addEventListener('open', async () => {
       socketConnecting = false;
+      lastPongAtMs = Date.now();
+      clearWsKeepalive();
+      // Chrome 116+ MV3 keeps the Service Worker alive while WebSocket traffic occurs < 30s
+      activeKeepaliveTimer = setInterval(() => {
+        if (activeSocket !== ws || ws.readyState !== WebSocket.OPEN) {
+          clearWsKeepalive();
+          return;
+        }
+        if (Date.now() - lastPongAtMs > WS_KEEPALIVE_INTERVAL_MS + WS_PONG_TIMEOUT_MS) {
+          clearWsKeepalive();
+          ensureRelayWebSocket(true).catch(() => {});
+          return;
+        }
+        try {
+          ws.send(JSON.stringify({ type: 'ping', ts: new Date().toISOString() }));
+        } catch {
+          clearWsKeepalive();
+        }
+      }, WS_KEEPALIVE_INTERVAL_MS);
+
       await setWsMeta({ state: 'connected', lastHeartbeatAt: new Date().toISOString(), lastError: '' });
       await refreshAndPublishTelemetry();
     });
 
     ws.addEventListener('message', (event) => {
+      lastPongAtMs = Date.now();
       (async () => {
         let msg;
         try {
           msg = JSON.parse(String(event.data || '{}'));
         } catch {
+          return;
+        }
+
+        if (msg.type === 'pong') {
+          await setWsMeta({ state: 'connected', lastHeartbeatAt: new Date().toISOString(), lastError: '' });
           return;
         }
 
@@ -818,6 +868,7 @@ async function ensureRelayWebSocket(forceReconnect = false) {
     ws.addEventListener('close', async (ev) => {
       socketConnecting = false;
       if (activeSocket === ws) {
+        clearWsKeepalive();
         activeSocket = null;
       }
       await setWsMeta({
@@ -828,6 +879,9 @@ async function ensureRelayWebSocket(forceReconnect = false) {
 
     ws.addEventListener('error', async () => {
       socketConnecting = false;
+      if (activeSocket === ws) {
+        clearWsKeepalive();
+      }
       await setWsMeta({
         state: 'error',
         lastError: 'WebSocket connection failed. Check Relay URL and Admin Pairing Secret.',
@@ -837,6 +891,7 @@ async function ensureRelayWebSocket(forceReconnect = false) {
     return { ok: true, state: 'connecting' };
   } catch (err) {
     socketConnecting = false;
+    clearWsKeepalive();
     activeSocket = null;
     const message = err instanceof Error ? err.message : 'Unable to initialize WebSocket.';
     await setWsMeta({ state: 'error', lastError: message });
@@ -919,10 +974,31 @@ if (typeof chrome !== 'undefined' && chrome.runtime) {
           await chrome.storage.local.set({ flowbeamConfig: { ...DEFAULT_CONFIG } });
         }
         await chrome.alarms.create(HEARTBEAT_ALARM, { periodInMinutes: 0.5 });
-        await refreshAndPublishTelemetry();
         await ensureRelayWebSocket();
+        await refreshAndPublishTelemetry();
       })();
     });
+  }
+
+  if (chrome.runtime.onStartup) {
+    chrome.runtime.onStartup.addListener(() => {
+      (async () => {
+        await chrome.alarms.create(HEARTBEAT_ALARM, { periodInMinutes: 0.5 });
+        await ensureRelayWebSocket();
+        await refreshAndPublishTelemetry();
+      })();
+    });
+  }
+
+  if (chrome.storage?.local && chrome.alarms) {
+    (async () => {
+      try {
+        await chrome.alarms.create(HEARTBEAT_ALARM, { periodInMinutes: 0.5 });
+        await ensureRelayWebSocket();
+      } catch {
+        // Ignore transient wake errors
+      }
+    })();
   }
 
   if (chrome.alarms?.onAlarm) {
@@ -940,8 +1016,8 @@ if (typeof chrome !== 'undefined' && chrome.runtime) {
       if (changeInfo.status !== 'complete') return;
       if (!tab.url || !tab.url.startsWith('https://flow.google.com/')) return;
       (async () => {
-        await refreshAndPublishTelemetry();
         await ensureRelayWebSocket();
+        await refreshAndPublishTelemetry();
       })();
     });
   }
@@ -980,14 +1056,15 @@ if (typeof chrome !== 'undefined' && chrome.runtime) {
       (async () => {
         try {
           if (type === 'FLOW_CONTENT_TELEMETRY') {
-            const telemetry = await refreshAndPublishTelemetry(message.status || null);
             await ensureRelayWebSocket();
+            const telemetry = await refreshAndPublishTelemetry(message.status || null);
             sendResponse({ ok: true, telemetry });
             return;
           }
 
           if (type === 'GET_POPUP_STATE') {
             await chrome.alarms.create(HEARTBEAT_ALARM, { periodInMinutes: 0.5 });
+            const wsEnsure = await ensureRelayWebSocket();
             const [config, telemetry, sessionStore] = await Promise.all([
               getConfig(),
               refreshAndPublishTelemetry(),
@@ -998,6 +1075,13 @@ if (typeof chrome !== 'undefined' && chrome.runtime) {
                 'activeJitter',
               ]),
             ]);
+            const liveWsState =
+              activeSocket?.readyState === WebSocket.OPEN
+                ? 'connected'
+                : activeSocket?.readyState === WebSocket.CONNECTING
+                  ? 'connecting'
+                  : wsEnsure.state || sessionStore.wsConnectionMeta?.state || 'disconnected';
+
             sendResponse({
               ok: true,
               config: {
@@ -1006,7 +1090,10 @@ if (typeof chrome !== 'undefined' && chrome.runtime) {
                 adminSecret: '', // Never echo stored admin secret back to UI DOM
               },
               telemetry,
-              wsConnectionMeta: sessionStore.wsConnectionMeta || { state: 'disconnected' },
+              wsConnectionMeta: {
+                ...(sessionStore.wsConnectionMeta || {}),
+                state: liveWsState,
+              },
               checkpointQueue: sessionStore.checkpointQueue || [],
               activeSessionMeta: sessionStore.activeSessionMeta || null,
               activeJitter: sessionStore.activeJitter || null,
@@ -1101,8 +1188,8 @@ if (typeof chrome !== 'undefined' && chrome.runtime) {
           }
 
           if (type === 'RESET_CIRCUIT_BREAKER') {
-            const safety = await resetCircuitBreaker();
-            sendResponse({ ok: true, safety });
+            const { safety, telemetry } = await resetCircuitBreaker();
+            sendResponse({ ok: true, safety, telemetry });
             return;
           }
 

@@ -568,6 +568,18 @@ describe('FlowBeam Security Attack-Vector Regression Suite', () => {
       assert.equal(contentSrc.includes('isElementVisibleInViewport(frame, 180, 180)'), true);
       assert.equal(contentSrc.includes("host === 'flow-content.google'"), true);
       assert.equal(contentSrc.includes("'.settings-trigger-button"), true);
+
+      const popupCss = fs.readFileSync(
+        path.join(REPO_ROOT, 'packages', 'extension', 'popup', 'popup.css'),
+        'utf8'
+      );
+      assert.match(popupCss, /\[hidden\]\s*\{\s*display:\s*none\s*!important;/);
+
+      const swSrc = fs.readFileSync(
+        path.join(REPO_ROOT, 'packages', 'extension', 'service-worker.js'),
+        'utf8'
+      );
+      assert.equal(swSrc.includes('WS_KEEPALIVE_INTERVAL_MS = 20_000'), true);
     });
   });
 });
