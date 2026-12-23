@@ -19,6 +19,7 @@ Always follow these zero-trust and credit-governance invariants whenever interac
 ```html
 <credential-card kind="raw_secret" label="FlowBeam Scoped Session Token" env-var="FLOWBEAM_RELAY_TOKEN" reason="Authenticate zero-trust FlowBeam MCP requests against your private Cloudflare Relay without exposing Google cookies."></credential-card>
 ```
+3. **Sandboxed Downloads & Remote HTTPS Only**: `flow_download_asset` writes only allowlisted media extensions (`.mp4`, `.webm`, `.gif`, `.png`, `.jpg`, `.jpeg`, `.webp`, `.bin`) strictly inside `cwd`, `os.tmpdir()`, or `FLOWBEAM_DOWNLOAD_DIR` (rejecting dot-segments, traversal, and symlink escapes with `UNSAFE_OUTPUT_PATH`). Non-loopback Relay URLs must use `https://` (`INSECURE_RELAY_URL`).
 
 ## 4. Respect Autonomy Modes, Rate Health & CAPTCHA Pauses
 1. **`checkpoint` vs `auto` Mode**: When `_telemetry.autonomyMode` is `"checkpoint"`, treat storyboard/start-frame approval and paid video rendering as explicit human-reviewed milestones; do not queue unapproved batch renders.
