@@ -23,7 +23,7 @@ import {
   validateAgentIntent,
 } from './protocol.js';
 
-const SW_BUILD = '0.1.14';
+const SW_BUILD = '0.1.15';
 const HEARTBEAT_ALARM = 'flowbeam-heartbeat';
 const BURST_WINDOW_MS = 10 * 60 * 1_000;
 const CHECKPOINT_TIMEOUT_MS = 120_000;
@@ -1697,6 +1697,14 @@ function executeProseMirrorMainWorldOp(op, rawText) {
         }
       }
       view.dispatch(tr);
+      editorEl.dispatchEvent(
+        new InputEvent('input', {
+          bubbles: true,
+          composed: true,
+          inputType: 'insertText',
+          data: paddedText,
+        })
+      );
       return { ok: true, insertStart, docTextLen: view.state.doc.textContent.length };
     }
 
