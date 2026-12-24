@@ -10,7 +10,7 @@
  */
 
 (() => {
-  const CONTENT_BUILD = '0.1.18';
+  const CONTENT_BUILD = '0.1.19';
   if (globalThis.__FLOWBEAM_CONTENT_BUILD__ === CONTENT_BUILD) {
     return;
   }
@@ -835,10 +835,25 @@
   }
 
   async function configureAngularSettingsOverlay(intent, isDirectAgentFirst = false) {
-    const findSettingsTrigger = () =>
-      document.querySelector(
-        '.settings-trigger-button, button[aria-label="Settings trigger" i], button[aria-label*="configuraci" i][aria-haspopup], button[aria-label*="ajustes" i][aria-haspopup]'
+    const hasRealLayoutDimensions = () =>
+      Array.from(document.querySelectorAll('button')).some(
+        (b) => typeof b.getBoundingClientRect === 'function' && b.getBoundingClientRect().width > 8
       );
+    const findSettingsTrigger = () => {
+      const checkReal = hasRealLayoutDimensions();
+      return (
+        Array.from(
+          document.querySelectorAll(
+            '.settings-trigger-button, button[aria-label="Settings trigger" i], button[aria-label*="configuraci" i][aria-haspopup], button[aria-label*="ajustes" i][aria-haspopup]'
+          )
+        ).find((btn) => {
+          if (btn.closest?.('flow-chat-feed, flow-chat-request-bubble, flow-agent-panel')) return false;
+          if (!checkReal || typeof btn.getBoundingClientRect !== 'function') return true;
+          const r = btn.getBoundingClientRect();
+          return r.width >= 8 && r.height >= 8;
+        }) || null
+      );
+    };
 
     const triggerBtn = findSettingsTrigger();
     if (!triggerBtn) {
@@ -1520,15 +1535,17 @@
           triggerRealClick(input);
           input.focus();
           setEditableText(input, '');
-          await sleepMs(100);
+          await sleepMs(110);
           const targetEl = input.querySelector?.('p') || input;
           targetEl.dispatchEvent(
             new KeyboardEvent('keydown', { key: '/', code: 'Slash', keyCode: 191, which: 191, bubbles: true, cancelable: true })
           );
-          setEditableText(input, typed);
+          setEditableText(input, '/');
           targetEl.dispatchEvent(
             new KeyboardEvent('keyup', { key: '/', code: 'Slash', keyCode: 191, which: 191, bubbles: true, cancelable: true })
           );
+          await sleepMs(110);
+          setEditableText(input, typed);
         }
 
         for (let t = 0; t < 12 && !cmdOption; t += 1) {
@@ -1569,8 +1586,15 @@
 
   function findComposerContainer() {
     const explicit = Array.from(
-      document.querySelectorAll('[data-flow-composer], flow-prompt-box, flow-composer')
-    ).find((el) => !el.closest?.('flow-agent-panel'));
+      document.querySelectorAll(
+        '[data-flow-composer], flow-base-prompt-box, flow-prompt-box, flow-composer'
+      )
+    ).find(
+      (el) =>
+        !el.closest?.(
+          'flow-chat-feed, flow-chat-request-bubble, flow-chat-media-gallery, flow-agent-panel'
+        )
+    );
     if (explicit) {
       return explicit;
     }
@@ -2878,7 +2902,7 @@
     if (!el) return false;
     if (
       el.closest?.(
-        '[data-flow-composer], flow-prompt-box, flow-composer, flow-agent-panel, flow-agent-centric-nav-rail, flow-agent-session-nav-list, flow-agent-session-thumbnail, flow-editable-text, flow-banner, flow-retention-optin-banner, mat-sidenav, aside, header, nav, .cdk-overlay-pane, .direct-command-chip, .attachment-chip, .ingredient-chip, .reference-chip, .frame-chip'
+        '[data-flow-composer], flow-base-prompt-box, flow-prompt-box, flow-composer, flow-agent-panel, flow-agent-centric-nav-rail, flow-agent-session-nav-list, flow-agent-session-thumbnail, flow-editable-text, flow-banner, flow-retention-optin-banner, mat-sidenav, aside, header, nav, .cdk-overlay-pane, .direct-command-chip, .attachment-chip, .ingredient-chip, .reference-chip, .frame-chip'
       )
     ) {
       return true;

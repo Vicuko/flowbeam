@@ -23,7 +23,7 @@ import {
   validateAgentIntent,
 } from './protocol.js';
 
-const SW_BUILD = '0.1.18';
+const SW_BUILD = '0.1.19';
 const HEARTBEAT_ALARM = 'flowbeam-heartbeat';
 const BURST_WINDOW_MS = 10 * 60 * 1_000;
 const CHECKPOINT_TIMEOUT_MS = 120_000;
@@ -1855,11 +1855,14 @@ function executeProseMirrorMainWorldOp(op, rawText) {
         'button[data-flow-generate], button[data-testid*="generate" i], button.generate-icon-button, button[aria-label="Start generation" i], button[aria-label*="Iniciar generaci" i], button[aria-label="Create" i], button[aria-label^="Create " i], button[aria-label^="Generate" i]'
       )
     );
-    let compBox = editorEl;
-    for (let d = 0; d < 7 && compBox?.parentElement; d += 1) {
-      const next = compBox.parentElement;
-      if (next.querySelector?.('flow-chat-feed, flow-video-tile, flow-grid-tile-container')) break;
-      compBox = next;
+    let compBox =
+      editorEl.closest?.('flow-base-prompt-box, flow-prompt-box, flow-composer') || editorEl;
+    if (compBox === editorEl) {
+      for (let d = 0; d < 7 && compBox?.parentElement; d += 1) {
+        const next = compBox.parentElement;
+        if (next.querySelector?.('flow-chat-feed, flow-video-tile, flow-grid-tile-container')) break;
+        compBox = next;
+      }
     }
     const compBtns = compBox ? Array.from(compBox.querySelectorAll('button')) : [];
     const merged = Array.from(new Set([...compBtns, ...explicitBtns]));
@@ -1985,16 +1988,9 @@ function executeProseMirrorMainWorldOp(op, rawText) {
   try {
     if (!view) {
       if (op === 'trigger_slash') {
-        pasteTextInMainWorld('', false);
-        const rawSlash = text && text.startsWith('/') ? text : `/${text || ''}`;
-        editorEl.dispatchEvent(
-          new KeyboardEvent('keydown', { key: '/', code: 'Slash', keyCode: 191, which: 191, bubbles: true, cancelable: true })
-        );
-        const res = pasteTextInMainWorld(rawSlash, false);
-        editorEl.dispatchEvent(
-          new KeyboardEvent('keyup', { key: '/', code: 'Slash', keyCode: 191, which: 191, bubbles: true, cancelable: true })
-        );
-        return { ok: true, method: res.method, docText: editorEl.textContent || '' };
+        // ProseMirror slash-suggestion plugins ignore ClipboardEvent('paste') by design;
+        // defer to content-script's async two-frame DOMObserver insertText('/' -> '/<command>').
+        return { ok: false, reason: 'defer_to_dom_slash' };
       }
 
       if (op === 'confirm_slash') {
