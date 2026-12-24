@@ -10,7 +10,7 @@
  */
 
 (() => {
-  const CONTENT_BUILD = '0.1.9';
+  const CONTENT_BUILD = '0.1.10';
   if (globalThis.__FLOWBEAM_CONTENT_BUILD__ === CONTENT_BUILD) {
     return;
   }
@@ -857,6 +857,9 @@
     };
 
     let pane = findSettingsPane();
+    if (!pane) {
+      await clearCdkBackdrops();
+    }
     for (let attempt = 0; attempt < 3 && !pane; attempt += 1) {
       clickAngularControl(findSettingsTrigger() || triggerBtn);
       for (let i = 0; i < 12 && !pane; i += 1) {
@@ -1166,11 +1169,11 @@
 
   async function closeDockedAgentPanelIfOpen() {
     // Dismiss any "OK, got it" / "Entendido" floating onboarding popover that intercepts clicks
-    const gotItBtn = Array.from(document.querySelectorAll('button')).find((b) =>
-      /^(?:ok,?\s*got\s*it|got\s*it|entendido)$/i.test(
-        (b.textContent || b.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim()
-      )
-    );
+    const gotItBtn = Array.from(document.querySelectorAll('button')).find((b) => {
+      const aria = (b.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+      const txt = (b.textContent || '').replace(/\s+/g, ' ').trim();
+      return /\b(?:ok,?\s*got\s*it|entendido)\b/i.test(aria) || /\b(?:ok,?\s*got\s*it|entendido)\b/i.test(txt);
+    });
     if (gotItBtn) {
       clickAngularControl(gotItBtn);
       await sleepMs(180);
@@ -1207,14 +1210,36 @@
     );
   }
 
+  function readChipLabelWithoutIcons(chip) {
+    if (!chip) return '';
+    const clone = typeof chip.cloneNode === 'function' ? chip.cloneNode(true) : null;
+    if (clone && typeof clone.querySelectorAll === 'function') {
+      clone.querySelectorAll('mat-icon, button').forEach((n) => n.remove());
+      const cleaned = (clone.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+      if (cleaned) return cleaned;
+    }
+    return (chip.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+  }
+
   function hasActiveDirectCommandChip(expectedCommand = '') {
     const chip = document.querySelector('.direct-command-chip');
-    if (!chip && !findRemoveCommandButton()) return false;
-    if (!expectedCommand || !chip) return true;
-    const chipTxt = (chip.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
-    if (expectedCommand === 'video') return /\bv[ií]deo\b/.test(chipTxt);
-    if (expectedCommand === 'image') return /\b(?:image|imagen)\b/.test(chipTxt);
-    if (expectedCommand === 'animate') return /\b(?:animate|animar)\b/.test(chipTxt);
+    const removeBtn = findRemoveCommandButton();
+    if (!chip && !removeBtn) return false;
+    if (!expectedCommand) return true;
+    const chipTxt = readChipLabelWithoutIcons(chip || removeBtn?.parentElement);
+    if (!chipTxt) {
+      // Remove command button is mounted without readable text label
+      return Boolean(removeBtn);
+    }
+    if (expectedCommand === 'video') {
+      return /\/?v[ií]deo/i.test(chipTxt);
+    }
+    if (expectedCommand === 'image') {
+      return /\/?(?:image|imagen)/i.test(chipTxt);
+    }
+    if (expectedCommand === 'animate') {
+      return /\/?(?:animate|animar)/i.test(chipTxt);
+    }
     return true;
   }
 
