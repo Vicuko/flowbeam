@@ -10,7 +10,7 @@
  */
 
 (() => {
-  const CONTENT_BUILD = '0.1.6';
+  const CONTENT_BUILD = '0.1.7';
   if (globalThis.__FLOWBEAM_CONTENT_BUILD__ === CONTENT_BUILD) {
     return;
   }
@@ -1137,12 +1137,27 @@
   }
 
   async function closeDockedAgentPanelIfOpen() {
-    const closeBtn = document.querySelector(
-      'flow-agent-panel .agent-panel-header button[aria-label="Close" i], flow-agent-panel .agent-panel-header button[aria-label="Cerrar" i]'
-    );
+    const closeSelectors = [
+      'flow-agent-panel .agent-panel-header button[aria-label*="Close" i]',
+      'flow-agent-panel .agent-panel-header button[aria-label*="Cerrar" i]',
+      'flow-agent-panel button[aria-label*="Close" i]',
+      'button[aria-label*="Close agent" i]',
+      'button[aria-label*="Collapse agent" i]',
+    ].join(', ');
+    let closeBtn = document.querySelector(closeSelectors);
+    if (!closeBtn) {
+      const headerBtns = Array.from(
+        document.querySelectorAll('flow-agent-panel .agent-panel-header button, flow-agent-panel header button')
+      );
+      closeBtn =
+        headerBtns.find((b) => {
+          const ic = (b.querySelector('mat-icon')?.textContent || '').trim().toLowerCase();
+          return ic === 'close' || ic === 'right_panel_close' || ic === 'dock_to_right';
+        }) || null;
+    }
     if (closeBtn) {
       clickAngularControl(closeBtn);
-      await sleepMs(450);
+      await sleepMs(400);
     }
     await clearCdkBackdrops();
   }
@@ -1153,6 +1168,17 @@
     );
   }
 
+  function hasActiveDirectCommandChip(expectedCommand = '') {
+    const chip = document.querySelector('.direct-command-chip');
+    if (!chip && !findRemoveCommandButton()) return false;
+    if (!expectedCommand || !chip) return true;
+    const chipTxt = (chip.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+    if (expectedCommand === 'video') return /\bv[ií]deo\b/.test(chipTxt);
+    if (expectedCommand === 'image') return /\b(?:image|imagen)\b/.test(chipTxt);
+    if (expectedCommand === 'animate') return /\b(?:animate|animar)\b/.test(chipTxt);
+    return true;
+  }
+
   function isAgentFirstComposer() {
     const hasLegacyAgentSwitch = Array.from(
       document.querySelectorAll('[role="switch"], button[aria-pressed]')
@@ -1161,14 +1187,25 @@
       return /^(?:Flow\s+)?Agent$/i.test(lbl);
     });
     if (hasLegacyAgentSwitch) return false;
-    if (document.querySelector('.direct-command-chip') || findRemoveCommandButton()) {
+    if (
+      document.querySelector('.direct-command-chip') ||
+      findRemoveCommandButton() ||
+      document.querySelector('flow-agent-panel')
+    ) {
       return true;
     }
     const input = findComposerInput();
+    if (input?.classList?.contains('ProseMirror')) {
+      return true;
+    }
+    const placeholderNode =
+      input?.querySelector?.('[data-placeholder]') ||
+      document.querySelector('.ProseMirror [data-placeholder], [data-placeholder*="direct" i], [data-placeholder*="/" i]');
     const hint = (
       input?.getAttribute?.('aria-label') ||
       input?.getAttribute?.('placeholder') ||
       input?.getAttribute?.('data-placeholder') ||
+      placeholderNode?.getAttribute?.('data-placeholder') ||
       ''
     ).toLowerCase();
     return hint.includes('direct prompting') || hint.includes('/ for ') || hint.includes('/ para ');
@@ -1205,7 +1242,8 @@
       const selection = globalThis.getSelection?.();
       if (selection) {
         const range = document.createRange();
-        range.selectNodeContents(input);
+        const targetNode = input.querySelector?.('p') || input;
+        range.selectNodeContents(targetNode);
         selection.removeAllRanges();
         selection.addRange(range);
       }
@@ -1258,16 +1296,8 @@
           ? 'animate'
           : 'video';
 
-    const existingChip = document.querySelector('.direct-command-chip');
-    if (existingChip) {
-      const chipTxt = (existingChip.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
-      const matchesExisting =
-        (command === 'video' && /\bv[ií]deo\b/.test(chipTxt)) ||
-        (command === 'image' && /\b(?:image|imagen)\b/.test(chipTxt)) ||
-        (command === 'animate' && /\b(?:animate|animar)\b/.test(chipTxt));
-      if (matchesExisting) {
-        return true;
-      }
+    if (hasActiveDirectCommandChip(command)) {
+      return true;
     }
 
     const removeBtn = findRemoveCommandButton();
@@ -1284,56 +1314,94 @@
       await sleepMs(160);
     }
 
-    const input = findComposerInput();
-    if (!input) return false;
-
-    setEditableText(input, '');
-    await sleepMs(80);
-    input.dispatchEvent(
-      new KeyboardEvent('keydown', { key: '/', code: 'Slash', bubbles: true, cancelable: true })
-    );
-    setEditableText(input, '/');
-    input.dispatchEvent(
-      new KeyboardEvent('keyup', { key: '/', code: 'Slash', bubbles: true, cancelable: true })
-    );
-
     const cmdRegex =
       command === 'video'
-        ? /^\/v[ií]deo\b/i
+        ? /^\/?v[ií]deo\b/i
         : command === 'animate'
-          ? /^\/(?:animate|animar)\b/i
-          : /^\/(?:image|imagen)\b/i;
+          ? /^\/?(?:animate|animar)\b/i
+          : /^\/?(?:image|imagen)\b/i;
 
-    let cmdOption = null;
-    for (let t = 0; t < 15 && !cmdOption; t += 1) {
-      await sleepMs(120);
+    const findSlashMenuOption = () => {
       const options = Array.from(
         document.querySelectorAll(
-          '[role="listbox"] [role="option"], .cdk-overlay-pane [role="option"], [role="menu"] [role="menuitem"]'
+          '[role="listbox"] [role="option"], .cdk-overlay-pane [role="option"], [role="menu"] [role="menuitem"], .cdk-overlay-pane button, [class*="command-menu" i] button, [class*="slash" i] [role="option"]'
         )
-      );
-      cmdOption =
-        options.find((opt) => cmdRegex.test((opt.textContent || opt.getAttribute('aria-label') || '').trim())) ||
+      ).filter((el) => !el.closest('.direct-command-chip') && isElementVisibleInViewport(el, 16, 12));
+      return (
+        options.find((opt) => {
+          const txt = (opt.textContent || opt.getAttribute('aria-label') || '').trim();
+          return txt.startsWith('/') && cmdRegex.test(txt);
+        }) ||
         options.find((opt) => {
           const txt = (opt.textContent || opt.getAttribute('aria-label') || '').toLowerCase();
           return txt.includes(`/${command}`);
         }) ||
-        null;
-    }
+        null
+      );
+    };
 
-    if (!cmdOption) {
-      return false;
-    }
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const input = findComposerInput();
+      if (!input) return false;
 
-    clickAngularControl(cmdOption);
-    for (let t = 0; t < 12; t += 1) {
+      triggerRealClick(input);
+      input.focus();
+      setEditableText(input, '');
       await sleepMs(120);
-      if (findRemoveCommandButton() || document.querySelector('.direct-command-chip')) {
-        await sleepMs(200);
-        return true;
+
+      // Place collapsed caret inside ProseMirror's inner <p> before typing '/'
+      try {
+        const sel = globalThis.getSelection?.();
+        if (sel) {
+          const targetP = input.querySelector?.('p') || input;
+          const r = document.createRange();
+          r.selectNodeContents(targetP);
+          r.collapse(true);
+          sel.removeAllRanges();
+          sel.addRange(r);
+        }
+      } catch {
+        // ignore selection error
+      }
+
+      const typed = attempt === 0 ? '/' : `/${command}`;
+      input.dispatchEvent(
+        new KeyboardEvent('keydown', { key: '/', code: 'Slash', bubbles: true, cancelable: true })
+      );
+      setEditableText(input, typed);
+      input.dispatchEvent(
+        new KeyboardEvent('keyup', { key: '/', code: 'Slash', bubbles: true, cancelable: true })
+      );
+
+      let cmdOption = null;
+      for (let t = 0; t < 15 && !cmdOption; t += 1) {
+        await sleepMs(120);
+        if (hasActiveDirectCommandChip(command)) return true;
+        cmdOption = findSlashMenuOption();
+      }
+
+      if (cmdOption) {
+        clickAngularControl(cmdOption);
+      } else {
+        // Fallback: press Enter/Tab on highlighted ProseMirror slash suggestion
+        input.dispatchEvent(
+          new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true })
+        );
+        input.dispatchEvent(
+          new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true })
+        );
+      }
+
+      for (let t = 0; t < 12; t += 1) {
+        await sleepMs(120);
+        if (hasActiveDirectCommandChip(command)) {
+          await sleepMs(200);
+          return true;
+        }
       }
     }
-    return Boolean(findRemoveCommandButton() || document.querySelector('.direct-command-chip'));
+
+    return hasActiveDirectCommandChip(command);
   }
 
   async function populateComposerFields(intent) {
@@ -1342,7 +1410,14 @@
 
     const agentFirst = isAgentFirstComposer();
     if (agentFirst) {
-      await ensureAgentFirstDirectCommand(intent);
+      const chipReady = await ensureAgentFirstDirectCommand(intent);
+      if (!chipReady) {
+        return {
+          ok: false,
+          error:
+            'Could not activate /video direct command chip in Google Flow composer; refusing to fall back to conversational Omni Agent (12 credits).',
+        };
+      }
     } else {
       await ensureManualComposerMode();
     }
