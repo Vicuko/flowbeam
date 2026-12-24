@@ -23,7 +23,7 @@ import {
   validateAgentIntent,
 } from './protocol.js';
 
-const SW_BUILD = '0.1.16';
+const SW_BUILD = '0.1.17';
 const HEARTBEAT_ALARM = 'flowbeam-heartbeat';
 const BURST_WINDOW_MS = 10 * 60 * 1_000;
 const CHECKPOINT_TIMEOUT_MS = 120_000;
@@ -1553,48 +1553,336 @@ if (typeof chrome !== 'undefined' && chrome.runtime) {
 
 function executeProseMirrorMainWorldOp(op, rawText) {
   const text = String(rawText ?? '');
-  const findPmView = (root) => {
+  const excludedSelector =
+    'flow-chat-feed, flow-chat-request-bubble, flow-chat-media-gallery, flow-editable-text, flow-agent-centric-nav-rail, flow-agent-session-nav-list, flow-banner, flow-retention-optin-banner, flow-agent-panel, header, nav';
+
+  const isPmEditorView = (obj) =>
+    Boolean(
+      obj &&
+        typeof obj === 'object' &&
+        obj.state &&
+        typeof obj.state === 'object' &&
+        obj.state.doc &&
+        obj.state.tr &&
+        typeof obj.dispatch === 'function'
+    );
+
+  const findPmViewDeep = (root) => {
     if (!root) return null;
-    if (root.pmViewDesc?.view) return root.pmViewDesc.view;
-    const walk = typeof root.querySelectorAll === 'function' ? root.querySelectorAll('*') : [];
-    for (const node of walk) {
-      if (node.pmViewDesc?.view) return node.pmViewDesc.view;
+    if (isPmEditorView(root.pmViewDesc?.view)) return root.pmViewDesc.view;
+    const seeds = [
+      root,
+      root.parentElement,
+      root.closest?.('flow-structured-prompt-text, flow-prompt-box, flow-composer'),
+      ...Array.from(typeof root.querySelectorAll === 'function' ? root.querySelectorAll('*') : []).slice(0, 12),
+    ].filter(Boolean);
+
+    const visited = new WeakSet();
+    const queue = seeds.map((s) => ({ obj: s, depth: 0 }));
+    let inspected = 0;
+
+    while (queue.length > 0 && inspected < 350) {
+      const { obj, depth } = queue.shift();
+      if (!obj || (typeof obj !== 'object' && typeof obj !== 'function')) continue;
+      if (visited.has(obj)) continue;
+      visited.add(obj);
+      inspected += 1;
+
+      if (isPmEditorView(obj)) {
+        return obj;
+      }
+      if (depth >= 3) continue;
+
+      if (Array.isArray(obj)) {
+        const cap = Math.min(obj.length, 45);
+        for (let i = 0; i < cap; i += 1) {
+          const item = obj[i];
+          if (item && typeof item === 'object' && !(item instanceof Node) && item !== window) {
+            queue.push({ obj: item, depth: depth + 1 });
+          }
+        }
+        continue;
+      }
+
+      let keys = [];
+      try {
+        keys = Object.getOwnPropertyNames(obj).slice(0, 40);
+      } catch {
+        keys = [];
+      }
+      for (const k of keys) {
+        if (k === 'ownerDocument' || k === 'parentNode' || k === 'parentElement' || k === 'children' || k === 'childNodes' || k === 'view' && obj === document) {
+          continue;
+        }
+        let val = null;
+        try {
+          val = obj[k];
+        } catch {
+          val = null;
+        }
+        if (!val || typeof val !== 'object' || val === window || val === document) continue;
+        if (val instanceof Node) continue;
+        if (isPmEditorView(val)) return val;
+        queue.push({ obj: val, depth: depth + 1 });
+      }
     }
     return null;
   };
 
-  const orderedCandidates = [
+  const rawCandidates = [
     ...Array.from(document.querySelectorAll('.ProseMirror[contenteditable="true"], .ProseMirror')),
-    ...Array.from(document.querySelectorAll('[contenteditable="true"][role="textbox"], [contenteditable="true"]')),
-  ].filter(
-    (el) =>
-      !el.closest(
-        'flow-editable-text, flow-agent-centric-nav-rail, flow-agent-session-nav-list, flow-banner, flow-retention-optin-banner, flow-agent-panel, header, nav'
+    ...Array.from(
+      document.querySelectorAll(
+        'flow-structured-prompt-text [contenteditable="true"], [contenteditable="true"][role="textbox"], [contenteditable="true"]'
       )
-  );
+    ),
+  ].filter((el) => !el.closest(excludedSelector));
 
-  let editorEl = null;
-  let view = null;
-  for (const requireVisibleSize of [true, false]) {
-    for (const cand of orderedCandidates) {
-      if (requireVisibleSize && (cand.offsetWidth <= 20 || cand.offsetHeight <= 10)) {
-        continue;
-      }
-      const v = findPmView(cand);
-      if (v && v.state && typeof v.dispatch === 'function') {
+  // Deduplicate and prefer visible bottom-most composer input
+  const uniqueCandidates = Array.from(new Set(rawCandidates)).sort((a, b) => {
+    const ra = typeof a.getBoundingClientRect === 'function' ? a.getBoundingClientRect().top : 0;
+    const rb = typeof b.getBoundingClientRect === 'function' ? b.getBoundingClientRect().top : 0;
+    return rb - ra;
+  });
+
+  let editorEl =
+    uniqueCandidates.find((c) => c.offsetWidth > 20 && c.offsetHeight > 10) ||
+    uniqueCandidates[0] ||
+    null;
+
+  if (!editorEl) {
+    return { ok: false, reason: 'no_editor_element' };
+  }
+
+  let view = findPmViewDeep(editorEl);
+  if (!view) {
+    for (const cand of uniqueCandidates) {
+      const v = findPmViewDeep(cand);
+      if (v) {
         editorEl = cand;
         view = v;
         break;
       }
     }
-    if (editorEl && view) break;
   }
 
-  if (!editorEl) {
-    return { ok: false, reason: orderedCandidates.length > 0 ? 'no_pm_view' : 'no_editor_element' };
-  }
+  const selectTrailingEditorRange = (preserveLeadingChips) => {
+    const targetBlock = editorEl.querySelector('p') || editorEl;
+    const range = document.createRange();
+    let hasInlineChip = false;
+    if (preserveLeadingChips) {
+      const chips = editorEl.querySelectorAll(
+        '.direct-command-chip, .attachment-chip, .ingredient-chip, .reference-chip, .frame-chip, [data-flow-attached-asset], [contenteditable="false"]'
+      );
+      const lastChip = chips.length > 0 ? chips[chips.length - 1] : null;
+      if (lastChip) {
+        let chipAnchor = lastChip;
+        while (
+          chipAnchor.parentElement &&
+          chipAnchor.parentElement !== editorEl &&
+          chipAnchor.parentElement !== targetBlock
+        ) {
+          chipAnchor = chipAnchor.parentElement;
+        }
+        if (chipAnchor.parentNode) {
+          range.setStartAfter(chipAnchor);
+          range.setEnd(chipAnchor.parentNode, chipAnchor.parentNode.childNodes.length);
+          hasInlineChip = true;
+        }
+      }
+    }
+    if (!hasInlineChip) {
+      range.selectNodeContents(targetBlock);
+    }
+    const sel = window.getSelection?.();
+    if (sel) {
+      sel.removeAllRanges();
+      sel.addRange(range);
+      document.dispatchEvent(new Event('selectionchange'));
+    }
+    return { range, hasInlineChip, targetBlock };
+  };
+
+  const pasteTextInMainWorld = (str, preserveLeadingChips) => {
+    if (typeof editorEl.focus === 'function') {
+      editorEl.focus();
+    }
+    const { range, hasInlineChip } = selectTrailingEditorRange(preserveLeadingChips);
+    const outStr = hasInlineChip && str && !str.startsWith(' ') ? ` ${str}` : str;
+
+    if (!outStr) {
+      const delBefore = new InputEvent('beforeinput', {
+        bubbles: true,
+        cancelable: true,
+        composed: true,
+        inputType: 'deleteContentBackward',
+      });
+      editorEl.dispatchEvent(delBefore);
+      if (!delBefore.defaultPrevented) {
+        range.deleteContents();
+      }
+      editorEl.dispatchEvent(
+        new InputEvent('input', {
+          bubbles: true,
+          composed: true,
+          inputType: 'deleteContentBackward',
+        })
+      );
+      return { ok: true, method: 'main_clear', docTextLen: (editorEl.textContent || '').length };
+    }
+
+    const probe = outStr.trim().slice(0, 18);
+    if (typeof DataTransfer === 'function' && typeof ClipboardEvent === 'function') {
+      const dt = new DataTransfer();
+      dt.setData('text/plain', outStr);
+      const pasteEv = new ClipboardEvent('paste', {
+        bubbles: true,
+        cancelable: true,
+        composed: true,
+        clipboardData: dt,
+      });
+      editorEl.dispatchEvent(pasteEv);
+      if (pasteEv.defaultPrevented && (!probe || (editorEl.textContent || '').includes(probe))) {
+        editorEl.dispatchEvent(
+          new InputEvent('input', {
+            bubbles: true,
+            composed: true,
+            inputType: 'insertFromPaste',
+            data: outStr,
+          })
+        );
+        return {
+          ok: true,
+          method: 'main_paste',
+          insertStart: hasInlineChip ? 2 : 1,
+          docTextLen: (editorEl.textContent || '').length,
+        };
+      }
+
+      const beforePaste = new InputEvent('beforeinput', {
+        bubbles: true,
+        cancelable: true,
+        composed: true,
+        inputType: 'insertFromPaste',
+        data: outStr,
+        dataTransfer: dt,
+      });
+      editorEl.dispatchEvent(beforePaste);
+      if (beforePaste.defaultPrevented && (!probe || (editorEl.textContent || '').includes(probe))) {
+        return {
+          ok: true,
+          method: 'main_beforeinput_paste',
+          insertStart: hasInlineChip ? 2 : 1,
+          docTextLen: (editorEl.textContent || '').length,
+        };
+      }
+    }
+
+    const beforeIns = new InputEvent('beforeinput', {
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+      inputType: 'insertText',
+      data: outStr,
+    });
+    editorEl.dispatchEvent(beforeIns);
+    if (beforeIns.defaultPrevented && (!probe || (editorEl.textContent || '').includes(probe))) {
+      return {
+        ok: true,
+        method: 'main_beforeinput_text',
+        insertStart: hasInlineChip ? 2 : 1,
+        docTextLen: (editorEl.textContent || '').length,
+      };
+    }
+
+    let execOk = false;
+    try {
+      if (typeof document.execCommand === 'function') {
+        execOk = document.execCommand('insertText', false, outStr);
+      }
+    } catch {
+      execOk = false;
+    }
+    if (!execOk || (probe && !(editorEl.textContent || '').includes(probe))) {
+      range.deleteContents();
+      const tn = document.createTextNode(outStr);
+      range.insertNode(tn);
+      range.setStartAfter(tn);
+      range.collapse(true);
+      const sel = window.getSelection?.();
+      if (sel) {
+        sel.removeAllRanges();
+        sel.addRange(range);
+      }
+      editorEl.dispatchEvent(
+        new InputEvent('input', {
+          bubbles: true,
+          composed: true,
+          inputType: 'insertText',
+          data: outStr,
+        })
+      );
+      return {
+        ok: true,
+        method: 'main_dom_range',
+        insertStart: hasInlineChip ? 2 : 1,
+        docTextLen: (editorEl.textContent || '').length,
+      };
+    }
+
+    return {
+      ok: true,
+      method: 'main_exec_command',
+      insertStart: hasInlineChip ? 2 : 1,
+      docTextLen: (editorEl.textContent || '').length,
+    };
+  };
 
   try {
+    if (!view) {
+      if (op === 'trigger_slash') {
+        pasteTextInMainWorld('', false);
+        const rawSlash = text && text.startsWith('/') ? text : `/${text || ''}`;
+        editorEl.dispatchEvent(
+          new KeyboardEvent('keydown', { key: '/', code: 'Slash', keyCode: 191, which: 191, bubbles: true, cancelable: true })
+        );
+        const res = pasteTextInMainWorld(rawSlash, false);
+        editorEl.dispatchEvent(
+          new KeyboardEvent('keyup', { key: '/', code: 'Slash', keyCode: 191, which: 191, bubbles: true, cancelable: true })
+        );
+        return { ok: true, method: res.method, docText: editorEl.textContent || '' };
+      }
+
+      if (op === 'confirm_slash') {
+        const enterDown = new KeyboardEvent('keydown', {
+          key: 'Enter',
+          code: 'Enter',
+          keyCode: 13,
+          which: 13,
+          bubbles: true,
+          cancelable: true,
+        });
+        const handled = !editorEl.dispatchEvent(enterDown);
+        editorEl.dispatchEvent(
+          new KeyboardEvent('keyup', {
+            key: 'Enter',
+            code: 'Enter',
+            keyCode: 13,
+            which: 13,
+            bubbles: true,
+            cancelable: true,
+          })
+        );
+        return { ok: true, method: 'main_key_enter', handled, docText: editorEl.textContent || '' };
+      }
+
+      if (op === 'set_prompt') {
+        return pasteTextInMainWorld(text, true);
+      }
+
+      return { ok: false, reason: 'unknown_op' };
+    }
+
     if (typeof view.focus === 'function') {
       view.focus();
     } else if (typeof editorEl.focus === 'function') {
@@ -1604,7 +1892,6 @@ function executeProseMirrorMainWorldOp(op, rawText) {
     const TextSelectionCtor = state.selection?.constructor;
 
     if (op === 'trigger_slash') {
-      // 1. Clear document content cleanly to an empty paragraph and position cursor at pos 1
       let tr = state.tr;
       if (state.doc.content.size > 2) {
         tr = tr.delete(1, state.doc.content.size - 1);
@@ -1618,8 +1905,6 @@ function executeProseMirrorMainWorldOp(op, rawText) {
       }
       view.dispatch(tr);
 
-      // 2. Always trigger bare '/' first so ProseMirror's slash-command suggestion plugin opens,
-      //    then append the filter suffix ('image' | 'animate' | 'video') so the desired command is item #1!
       const rawSlash = text && text.startsWith('/') ? text : `/${text || ''}`;
       const suffix = rawSlash.slice(1);
 
@@ -1652,7 +1937,7 @@ function executeProseMirrorMainWorldOp(op, rawText) {
       if (suffix) {
         insertViaPm(suffix);
       }
-      return { ok: true, docText: view.state.doc.textContent };
+      return { ok: true, method: 'pm_view', docText: view.state.doc.textContent };
     }
 
     if (op === 'confirm_slash') {
@@ -1681,11 +1966,10 @@ function executeProseMirrorMainWorldOp(op, rawText) {
           cancelable: true,
         })
       );
-      return { ok: true, handled, docText: view.state.doc.textContent };
+      return { ok: true, method: 'pm_view', handled, docText: view.state.doc.textContent };
     }
 
     if (op === 'set_prompt') {
-      // Preserve any leading non-text inline command chip node inside the first block
       const firstBlock = state.doc.firstChild;
       let insertStart = 1;
       if (firstBlock && firstBlock.childCount > 0) {
@@ -1720,7 +2004,7 @@ function executeProseMirrorMainWorldOp(op, rawText) {
           data: paddedText,
         })
       );
-      return { ok: true, insertStart, docTextLen: view.state.doc.textContent.length };
+      return { ok: true, method: 'pm_view', insertStart, docTextLen: view.state.doc.textContent.length };
     }
 
     return { ok: false, reason: 'unknown_op' };

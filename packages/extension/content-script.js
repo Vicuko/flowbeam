@@ -10,7 +10,7 @@
  */
 
 (() => {
-  const CONTENT_BUILD = '0.1.16';
+  const CONTENT_BUILD = '0.1.17';
   if (globalThis.__FLOWBEAM_CONTENT_BUILD__ === CONTENT_BUILD) {
     return;
   }
@@ -1084,23 +1084,29 @@
 
   function findComposerInput() {
     const excludedChromeSelector =
-      'flow-editable-text, flow-agent-centric-nav-rail, flow-agent-session-nav-list, flow-banner, flow-retention-optin-banner, header, nav';
+      'flow-chat-feed, flow-chat-request-bubble, flow-chat-media-gallery, flow-editable-text, flow-agent-centric-nav-rail, flow-agent-session-nav-list, flow-banner, flow-retention-optin-banner, header, nav';
     const editableSelectors = [
       '.ProseMirror[contenteditable="true"]',
+      'flow-structured-prompt-text [contenteditable="true"]',
       '[contenteditable="true"][role="textbox"]',
       'main [contenteditable="true"]',
       '[contenteditable="true"]',
     ];
-    // Prefer main project composer outside docked flow-agent-panel and nav-rail title inputs first
+    // Prefer main bottom project composer outside docked flow-agent-panel, nav-rail, and historical chat bubbles
     for (const excludeAgentPanel of [true, false]) {
       for (const sel of editableSelectors) {
-        const nodes = document.querySelectorAll(sel);
-        for (const node of nodes) {
-          if (node.closest?.(excludedChromeSelector)) continue;
-          if (excludeAgentPanel && node.closest?.('flow-agent-panel')) continue;
-          if (isElementVisibleInViewport(node, 24, 12)) {
-            return node;
-          }
+        const matches = Array.from(document.querySelectorAll(sel)).filter((node) => {
+          if (node.closest?.(excludedChromeSelector)) return false;
+          if (excludeAgentPanel && node.closest?.('flow-agent-panel')) return false;
+          return isElementVisibleInViewport(node, 24, 12);
+        });
+        if (matches.length > 0) {
+          matches.sort((a, b) => {
+            const ra = typeof a.getBoundingClientRect === 'function' ? a.getBoundingClientRect().top : 0;
+            const rb = typeof b.getBoundingClientRect === 'function' ? b.getBoundingClientRect().top : 0;
+            return rb - ra;
+          });
+          return matches[0];
         }
       }
     }
@@ -1124,7 +1130,7 @@
 
     return Array.from(
       document.querySelectorAll(
-        '.ProseMirror[contenteditable="true"], textarea[data-flow-prompt], [contenteditable="true"][role="textbox"], main [contenteditable="true"], textarea'
+        '.ProseMirror[contenteditable="true"], flow-structured-prompt-text [contenteditable="true"], textarea[data-flow-prompt], [contenteditable="true"][role="textbox"], main [contenteditable="true"], textarea'
       )
     ).find((el) => !el.closest?.(excludedChromeSelector)) || null;
   }
@@ -1212,9 +1218,33 @@
     await clearCdkBackdrops();
   }
 
+  function findActiveDirectCommandChip() {
+    const excluded =
+      'flow-chat-feed, flow-chat-request-bubble, flow-chat-media-gallery, flow-agent-centric-nav-rail, flow-agent-panel, header, nav';
+    const compRoot = findComposerContainer();
+    if (compRoot && typeof compRoot.querySelector === 'function') {
+      const inComp = compRoot.querySelector('.direct-command-chip');
+      if (inComp) return inComp;
+    }
+    return (
+      Array.from(document.querySelectorAll('.direct-command-chip')).find(
+        (el) => !el.closest?.(excluded)
+      ) || null
+    );
+  }
+
   function findRemoveCommandButton() {
-    return document.querySelector(
-      'button[aria-label="Remove command" i], button[aria-label*="Quitar comando" i], button[aria-label*="Eliminar comando" i], .direct-command-chip button'
+    const excluded =
+      'flow-chat-feed, flow-chat-request-bubble, flow-chat-media-gallery, flow-agent-centric-nav-rail, flow-agent-panel, header, nav';
+    const selector =
+      'button[aria-label="Remove command" i], button[aria-label*="Quitar comando" i], button[aria-label*="Eliminar comando" i], .direct-command-chip button';
+    const compRoot = findComposerContainer();
+    if (compRoot && typeof compRoot.querySelector === 'function') {
+      const inComp = compRoot.querySelector(selector);
+      if (inComp) return inComp;
+    }
+    return (
+      Array.from(document.querySelectorAll(selector)).find((el) => !el.closest?.(excluded)) || null
     );
   }
 
@@ -1230,7 +1260,7 @@
   }
 
   function hasActiveDirectCommandChip(expectedCommand = '') {
-    const chip = document.querySelector('.direct-command-chip');
+    const chip = findActiveDirectCommandChip();
     const removeBtn = findRemoveCommandButton();
     if (!chip && !removeBtn) return false;
     if (!expectedCommand) return true;
@@ -2418,9 +2448,11 @@
       input.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: intent.prompt }));
       input.dispatchEvent(new Event('change', { bubbles: true }));
     } else {
-      // 1. Primary path: dispatch real ProseMirror EditorView transaction in MAIN world (preserves .direct-command-chip & inline chips even when unfocused!)
+      // 1. Primary path: dispatch real ProseMirror EditorView transaction or MAIN-world ClipboardEvent('paste') (preserves .direct-command-chip & inline chips even when unfocused!)
       const pmSet = await callProseMirrorBridge('set_prompt', intent.prompt);
-      lastPmSetDiag = pmSet?.ok ? `ok(pos=${pmSet.insertStart},len=${pmSet.docTextLen})` : `err(${pmSet?.reason || 'none'})`;
+      lastPmSetDiag = pmSet?.ok
+        ? `ok:${pmSet.method || 'pm'}(pos=${pmSet.insertStart ?? 1},len=${pmSet.docTextLen ?? 0})`
+        : `err(${pmSet?.reason || 'none'})`;
       const probePrefix = intent.prompt.slice(0, 20).trim();
       if (!pmSet?.ok || !(input.textContent || '').includes(probePrefix)) {
         triggerRealClick(input);
@@ -2548,8 +2580,9 @@
       };
     }
 
-    const activeDirectChip =
-      readChipLabelWithoutIcons(document.querySelector('.direct-command-chip')) || 'none';
+    const activeDirectChip = readChipLabelWithoutIcons(findActiveDirectCommandChip()) || 'none';
+    const liveInput = findComposerInput();
+    const liveSubmitBtn = findGenerateButton();
 
     return {
       ok: true,
@@ -2559,6 +2592,18 @@
       withinBudget: quote.quotedCredits <= intent.maxCredits,
       manualModeConfirmed: true,
       activeDirectChip,
+      composerDiag: {
+        pmSet: lastPmSetDiag,
+        editorTag: liveInput?.tagName?.toLowerCase() || 'none',
+        editorTextLen: (liveInput?.textContent || liveInput?.value || '').length,
+        submitBtnReady: Boolean(liveSubmitBtn),
+        submitBtnLabel: liveSubmitBtn
+          ? (liveSubmitBtn.getAttribute('aria-label') || liveSubmitBtn.textContent || '')
+              .replace(/\s+/g, ' ')
+              .trim()
+              .slice(0, 32)
+          : 'none',
+      },
       model: lastOverlayActiveModel || intent.model,
       mediaType: intent.mediaType,
       status: { ...status, modelsLive: refreshedModels },
@@ -2702,7 +2747,7 @@
 
     document
       .querySelectorAll(
-        'flow-grid-tile-container, flow-image-tile, flow-video-tile, flow-collection-tile, [data-asset-id], [data-flow-asset-id], [data-media-id], [data-flowbeam-asset-id], article[data-id], [data-testid*="asset-card" i], main figure'
+        'flow-grid-tile-container, flow-image-tile, flow-video-tile, flow-collection-tile, flow-chat-media-gallery figure, flow-chat-media-gallery [data-media-id], [data-asset-id], [data-flow-asset-id], [data-media-id], [data-flowbeam-asset-id], article[data-id], [data-testid*="asset-card" i], main figure'
       )
       .forEach(pushCandidate);
 
@@ -2739,7 +2784,7 @@
       if (el.scrollHeight <= (el.clientHeight || 0) + minDelta) return false;
       if (
         el.classList?.contains('page-container') ||
-        el.matches?.('cdk-virtual-scroll-viewport, [cdkscrollable]')
+        el.matches?.('cdk-virtual-scroll-viewport, [cdkscrollable], flow-chat-feed')
       ) {
         return true;
       }
@@ -2751,7 +2796,7 @@
     };
 
     document
-      .querySelectorAll('.page-container, cdk-virtual-scroll-viewport, [cdkscrollable]')
+      .querySelectorAll('.page-container, cdk-virtual-scroll-viewport, [cdkscrollable], flow-chat-feed')
       .forEach((el) => {
         if (isScrollableCanvasBox(el, 24)) {
           found.add(el);
@@ -2803,7 +2848,7 @@
     if (isFlowCustomTileTag(tag)) return true;
     return Boolean(
       el.closest?.(
-        'flow-grid-tile-container, flow-video-tile, flow-image-tile, flow-collection-tile, .page-container, cdk-virtual-scroll-viewport, [cdkscrollable]'
+        'flow-grid-tile-container, flow-video-tile, flow-image-tile, flow-collection-tile, flow-chat-media-gallery, .page-container, cdk-virtual-scroll-viewport, [cdkscrollable]'
       )
     );
   }
