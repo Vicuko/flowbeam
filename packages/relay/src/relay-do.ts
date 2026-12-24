@@ -273,7 +273,7 @@ export function buildCorsHeaders(request: Request, env?: Env): Headers {
     headers.set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
     headers.set(
       "Access-Control-Allow-Headers",
-      "Authorization, Content-Type, X-FlowBeam-Admin-Secret, X-FlowBeam-Account-Alias, X-FlowBeam-Sha256, X-FlowBeam-Timeout-Ms, MCP-Protocol-Version"
+      "Authorization, Content-Type, X-FlowBeam-Admin-Secret, X-FlowBeam-Account-Alias, X-FlowBeam-Sha256, X-FlowBeam-Source-Url, X-FlowBeam-Timeout-Ms, MCP-Protocol-Version"
     );
   }
   return headers;
@@ -1781,7 +1781,68 @@ export class FlowBeamRelayDO extends DurableObject<Env> {
       );
     }
 
-    if (!request.body) {
+    const rawSourceUrl = request.headers.get("x-flowbeam-source-url")?.trim() ?? "";
+    const isAllowedGoogleMediaCdn = (candidate: string): URL | null => {
+      try {
+        const parsed = new URL(candidate);
+        if (parsed.protocol !== "https:") return null;
+        const host = parsed.hostname.toLowerCase();
+        const allowed =
+          host === "storage.googleapis.com" ||
+          host.endsWith(".googleusercontent.com") ||
+          host.endsWith(".googlevideo.com") ||
+          host.endsWith(".ggpht.com") ||
+          host.endsWith(".gstatic.com") ||
+          host === "flow-content.google" ||
+          host.endsWith(".flow-content.google");
+        return allowed ? parsed : null;
+      } catch {
+        return null;
+      }
+    };
+
+    let sourceStream: ReadableStream<Uint8Array> | null = request.body;
+    let upstreamContentType: string | null = null;
+    let upstreamContentLength: string | null = request.headers.get("Content-Length");
+
+    if (rawSourceUrl.length > 0) {
+      const validatedSrc = isAllowedGoogleMediaCdn(rawSourceUrl);
+      if (!validatedSrc) {
+        return jsonResponse(
+          request,
+          { ok: false, error: "x-flowbeam-source-url must be an allowlisted HTTPS Google media CDN URL." },
+          400,
+          undefined,
+          this.env
+        );
+      }
+      const upstreamResp = await fetch(validatedSrc.href, { method: "GET", redirect: "follow" });
+      if (upstreamResp.url && !isAllowedGoogleMediaCdn(upstreamResp.url)) {
+        await upstreamResp.body?.cancel().catch(() => {});
+        return jsonResponse(
+          request,
+          { ok: false, error: "Post-redirect media URL is outside allowlisted Google media CDNs." },
+          400,
+          undefined,
+          this.env
+        );
+      }
+      if (!upstreamResp.ok || !upstreamResp.body) {
+        await upstreamResp.body?.cancel().catch(() => {});
+        return jsonResponse(
+          request,
+          { ok: false, error: `Upstream media CDN returned HTTP ${upstreamResp.status}.` },
+          502,
+          undefined,
+          this.env
+        );
+      }
+      sourceStream = upstreamResp.body;
+      upstreamContentType = upstreamResp.headers.get("Content-Type");
+      upstreamContentLength = upstreamResp.headers.get("Content-Length");
+    }
+
+    if (!sourceStream) {
       return jsonResponse(
         request,
         { ok: false, error: "Asset binary stream is required." },
@@ -1803,13 +1864,24 @@ export class FlowBeamRelayDO extends DurableObject<Env> {
       );
     }
 
-    const contentLengthHeader = request.headers.get("Content-Length");
-    if (contentLengthHeader !== null) {
-      const declaredBytes = Number(contentLengthHeader);
+    if (upstreamContentLength !== null && rawSourceUrl.length === 0) {
+      const declaredBytes = Number(upstreamContentLength);
       if (!Number.isFinite(declaredBytes) || declaredBytes < 0 || declaredBytes > MAX_ASSET_BYTES) {
         return jsonResponse(
           request,
           { ok: false, error: "Asset exceeds maximum 50 MB relay cache limit." },
+          413,
+          undefined,
+          this.env
+        );
+      }
+    } else if (upstreamContentLength !== null && rawSourceUrl.length > 0) {
+      const declaredBytes = Number(upstreamContentLength);
+      if (Number.isFinite(declaredBytes) && declaredBytes > MAX_ASSET_BYTES) {
+        await sourceStream.cancel().catch(() => {});
+        return jsonResponse(
+          request,
+          { ok: false, error: "Upstream asset exceeds maximum 50 MB relay cache limit." },
           413,
           undefined,
           this.env
@@ -1825,7 +1897,7 @@ export class FlowBeamRelayDO extends DurableObject<Env> {
         : DEFAULT_ASSET_TTL_MS;
 
     const rawContentType = (
-      request.headers.get("Content-Type") ?? "application/octet-stream"
+      upstreamContentType ?? request.headers.get("Content-Type") ?? "application/octet-stream"
     ).trim();
     const safeContentType =
       /^[A-Za-z0-9!#$&^_.+-]+\/[A-Za-z0-9!#$&^_.+-]+/.test(rawContentType)
@@ -1837,7 +1909,7 @@ export class FlowBeamRelayDO extends DurableObject<Env> {
       this.ctx.storage.sql.exec("DELETE FROM ephemeral_assets WHERE asset_id = ?", assetId);
     });
 
-    const reader = request.body.getReader();
+    const reader = sourceStream.getReader();
     const digestStream =
       typeof crypto.DigestStream === "function" ? new crypto.DigestStream("SHA-256") : null;
     const digestWriter = digestStream ? digestStream.getWriter() : null;

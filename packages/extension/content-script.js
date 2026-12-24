@@ -10,7 +10,7 @@
  */
 
 (() => {
-  const CONTENT_BUILD = '0.1.3';
+  const CONTENT_BUILD = '0.1.4';
   if (globalThis.__FLOWBEAM_CONTENT_BUILD__ === CONTENT_BUILD) {
     return;
   }
@@ -2049,7 +2049,31 @@
       };
     }
 
-    const resp = await fetch(parsedUrl.href, { credentials: 'same-origin' });
+    let resp;
+    try {
+      const credMode =
+        parsedUrl.protocol === 'blob:' || parsedUrl.origin === globalThis.location.origin
+          ? 'same-origin'
+          : 'omit';
+      resp = await fetch(parsedUrl.href, { credentials: credMode });
+    } catch (fetchErr) {
+      if (parsedUrl.protocol === 'https:' && parsedUrl.origin !== globalThis.location.origin) {
+        return {
+          ok: true,
+          deferredMediaUrl: parsedUrl.href,
+          assetId: intent.assetId,
+          exportTier,
+          creditsCharged: exportTier === '4k_upscaled_paid' ? 50 : 0,
+          status: await scrapeFlowStatus(),
+        };
+      }
+      return {
+        ok: false,
+        code: 'ASSET_FETCH_FAILED',
+        error: fetchErr instanceof Error ? fetchErr.message : 'Asset fetch failed.',
+        status,
+      };
+    }
     if (resp.url) {
       let finalUrl;
       try {

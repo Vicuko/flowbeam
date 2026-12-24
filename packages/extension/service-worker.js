@@ -23,7 +23,7 @@ import {
   validateAgentIntent,
 } from './protocol.js';
 
-const SW_BUILD = '0.1.3';
+const SW_BUILD = '0.1.4';
 const HEARTBEAT_ALARM = 'flowbeam-heartbeat';
 const BURST_WINDOW_MS = 10 * 60 * 1_000;
 const CHECKPOINT_TIMEOUT_MS = 120_000;
@@ -477,17 +477,108 @@ function base64ToUint8Array(base64) {
   return bytes;
 }
 
-async function uploadAssetBlobToRelay(assetId, contentType, sha256, base64Data) {
+function isAllowedGoogleMediaCdnUrl(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    return (
+      host === 'storage.googleapis.com' ||
+      host.endsWith('.googleusercontent.com') ||
+      host.endsWith('.googlevideo.com') ||
+      host.endsWith('.ggpht.com') ||
+      host.endsWith('.gstatic.com') ||
+      host === 'flow-content.google' ||
+      host.endsWith('.flow-content.google')
+    );
+  } catch {
+    return false;
+  }
+}
+
+async function uploadAssetBlobToRelay(assetId, contentType, sha256, base64Data, deferredMediaUrl = '') {
   const config = await getConfig();
   const endpoints = normalizeRelayEndpoints(config.relayUrl);
   if (!endpoints || !config.adminSecret) {
     return { ok: false, error: 'Relay URL or Admin Pairing Secret is not configured.' };
   }
 
+  const uploadUrl = `${endpoints.httpBase}/v1/assets/${encodeURIComponent(assetId)}`;
+
+  if (deferredMediaUrl) {
+    if (!isAllowedGoogleMediaCdnUrl(deferredMediaUrl)) {
+      return { ok: false, error: 'Deferred media URL is outside allowlisted Google media CDNs.' };
+    }
+
+    // Tier 2: Try uncredentialed fetch inside Service Worker (exempt from page connect-src CSP)
+    try {
+      const mediaResp = await fetch(deferredMediaUrl, { credentials: 'omit' });
+      if (mediaResp.ok) {
+        const mediaType = mediaResp.headers.get('content-type') || 'video/mp4';
+        const buf = await mediaResp.arrayBuffer();
+        const digestBuf = await crypto.subtle.digest('SHA-256', buf);
+        const computedSha = Array.from(new Uint8Array(digestBuf), (b) =>
+          b.toString(16).padStart(2, '0')
+        ).join('');
+        const blob = new Blob([buf], { type: mediaType });
+
+        const putResp = await fetch(uploadUrl, {
+          method: 'PUT',
+          headers: {
+            Authorization: `Bearer ${config.adminSecret}`,
+            'Content-Type': mediaType,
+            'x-flowbeam-sha256': computedSha,
+          },
+          body: blob,
+        });
+        if (!putResp.ok) {
+          return { ok: false, error: `Relay asset upload failed with HTTP ${putResp.status}.` };
+        }
+        return {
+          ok: true,
+          contentType: mediaType,
+          byteLength: buf.byteLength,
+          sha256: computedSha,
+        };
+      }
+    } catch {
+      // Fall through to Tier 3 when signed GCS bucket omits Access-Control-Allow-Origin
+    }
+
+    // Tier 3: Relay ingests the pre-signed Google media CDN URL directly over HTTPS (zero cookies)
+    const relayFetchResp = await fetch(uploadUrl, {
+      method: 'PUT',
+      headers: {
+        Authorization: `Bearer ${config.adminSecret}`,
+        'x-flowbeam-source-url': deferredMediaUrl,
+      },
+      body: '',
+    });
+    let relayData = null;
+    try {
+      relayData = await relayFetchResp.json();
+    } catch {
+      relayData = null;
+    }
+    if (!relayFetchResp.ok || !relayData?.ok) {
+      return {
+        ok: false,
+        error:
+          relayData?.error ||
+          `Relay pre-signed asset ingestion failed with HTTP ${relayFetchResp.status}.`,
+      };
+    }
+    return {
+      ok: true,
+      contentType: relayData.contentType || 'video/mp4',
+      byteLength: relayData.byteLength || 0,
+      sha256: relayData.sha256 || '',
+    };
+  }
+
   const bytes = base64ToUint8Array(base64Data);
   const blob = new Blob([bytes], { type: contentType || 'application/octet-stream' });
 
-  const uploadUrl = `${endpoints.httpBase}/v1/assets/${encodeURIComponent(assetId)}`;
   const resp = await fetch(uploadUrl, {
     method: 'PUT',
     headers: {
@@ -504,7 +595,12 @@ async function uploadAssetBlobToRelay(assetId, contentType, sha256, base64Data) 
       error: `Relay asset upload failed with HTTP ${resp.status}.`,
     };
   }
-  return { ok: true };
+  return {
+    ok: true,
+    contentType: contentType || 'application/octet-stream',
+    byteLength: bytes.byteLength,
+    sha256: sha256 || '',
+  };
 }
 
 async function enqueueCheckpointApproval(jobId, intent, quotedCredits) {
@@ -658,7 +754,8 @@ async function executeValidatedIntent(jobId, rawPayload) {
       dlRes.assetId,
       dlRes.contentType,
       dlRes.sha256,
-      dlRes.base64Data
+      dlRes.base64Data,
+      dlRes.deferredMediaUrl || ''
     );
     if (!upload.ok) {
       const telemetry = await refreshAndPublishTelemetry(dlRes.status || null);
@@ -675,9 +772,9 @@ async function executeValidatedIntent(jobId, rawPayload) {
       result: {
         assetId: dlRes.assetId,
         exportTier: dlRes.exportTier,
-        contentType: dlRes.contentType,
-        byteLength: dlRes.byteLength,
-        sha256: dlRes.sha256,
+        contentType: upload.contentType || dlRes.contentType || 'video/mp4',
+        byteLength: upload.byteLength ?? dlRes.byteLength ?? 0,
+        sha256: upload.sha256 || dlRes.sha256 || '',
         uploaded: true,
       },
       creditsCharged: dlRes.creditsCharged || 0,
