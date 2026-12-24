@@ -142,7 +142,8 @@ https://github.com/Vicuko/flowbeam
 
 | Version | Date | Changes | Status |
 |---------|------|---------|--------|
-| `0.1.7` | 2026-12-24 | Re-activates the `/video` direct-command chip automatically across consecutive multi-clip batch generations after Google Flow clears the ProseMirror composer, preventing unintended fallback into conversational `Omni 1.2 Flash` confirmation prompts. | Ready to Package |
+| `0.1.8` | 2026-12-24 | Added unfocused background-tab ProseMirror `/` command insertion, bilingual project canvas auto-open, main-canvas vs. docked-panel composer disambiguation, and settings-overlay fallback. | Ready to Package |
+| `0.1.7` | 2026-12-24 | Re-activates the `/video` direct-command chip automatically across consecutive multi-clip batch generations after Google Flow clears the ProseMirror composer, preventing unintended fallback into conversational `Omni 1.2 Flash` confirmation prompts. | Superseded |
 | `0.1.6` | 2026-12-24 | Eliminated multi-video-tile `assetId` collisions when Google Flow assigns generic `"Generated video"` labels across consecutive clips, and hardened automatic return from detail player view to the project grid. | Superseded |
 | `0.1.5` | 2026-12-24 | Follow `flow.google.com/asb/*` HTTP 302 media export redirects in the MV3 service worker with narrow Google media CDN host permissions, post-redirect host validation, `50 MB` size cap, and `SHA-256` verification. | Superseded |
 | `0.1.4` | 2026-12-24 | Added zero-cookie service worker and relay media ingestion support for cross-origin pre-signed Google CDN MP4 streams. | Superseded |

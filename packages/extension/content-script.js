@@ -10,7 +10,7 @@
  */
 
 (() => {
-  const CONTENT_BUILD = '0.1.7';
+  const CONTENT_BUILD = '0.1.8';
   if (globalThis.__FLOWBEAM_CONTENT_BUILD__ === CONTENT_BUILD) {
     return;
   }
@@ -1083,11 +1083,15 @@
       'main [contenteditable="true"]',
       '[contenteditable="true"]',
     ];
-    for (const sel of editableSelectors) {
-      const nodes = document.querySelectorAll(sel);
-      for (const node of nodes) {
-        if (isElementVisibleInViewport(node, 24, 12)) {
-          return node;
+    // Prefer main project composer outside docked flow-agent-panel first
+    for (const excludeAgentPanel of [true, false]) {
+      for (const sel of editableSelectors) {
+        const nodes = document.querySelectorAll(sel);
+        for (const node of nodes) {
+          if (excludeAgentPanel && node.closest?.('flow-agent-panel')) continue;
+          if (isElementVisibleInViewport(node, 24, 12)) {
+            return node;
+          }
         }
       }
     }
@@ -1102,6 +1106,7 @@
     for (const sel of textareaSelectors) {
       const nodes = document.querySelectorAll(sel);
       for (const node of nodes) {
+        if (node.closest?.('flow-agent-panel')) continue;
         if (isElementVisibleInViewport(node, 24, 12)) {
           return node;
         }
@@ -1109,28 +1114,32 @@
     }
 
     return document.querySelector(
-      'textarea[data-flow-prompt], [contenteditable="true"][role="textbox"], main [contenteditable="true"], textarea'
+      '.ProseMirror[contenteditable="true"], textarea[data-flow-prompt], [contenteditable="true"][role="textbox"], main [contenteditable="true"], textarea'
     );
   }
 
   async function ensureFlowProjectCanvasOpen() {
-    if (findComposerInput()) {
+    const onProjectRoute = /\/project\//i.test(globalThis.location?.pathname || '');
+    if (onProjectRoute && findComposerInput()) {
       return true;
     }
-    const candidates = Array.from(document.querySelectorAll('button, a[href*="/project/"]'));
-    const newProjectBtn =
-      candidates.find((el) =>
-        /\bnew\s+project\b/i.test((el.textContent || el.getAttribute('aria-label') || '').trim())
-      ) || candidates.find((el) => el.matches?.('a[href*="/project/"]'));
-
-    if (!newProjectBtn) {
-      return false;
-    }
-    triggerRealClick(newProjectBtn);
-    for (let i = 0; i < 20; i += 1) {
-      await sleepMs(200);
-      if (findComposerInput()) {
-        return true;
+    if (!onProjectRoute) {
+      const candidates = Array.from(document.querySelectorAll('a[href*="/project/"], button'));
+      const existingProjectLink = candidates.find((el) => el.matches?.('a[href*="/project/"]'));
+      const newProjectBtn = candidates.find((el) =>
+        /\b(?:new\s+project|nuevo\s+proyecto|create\s+project|crear\s+proyecto)\b/i.test(
+          (el.textContent || el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim()
+        )
+      );
+      const target = existingProjectLink || newProjectBtn;
+      if (target) {
+        clickAngularControl(target);
+        for (let i = 0; i < 25; i += 1) {
+          await sleepMs(200);
+          if (findComposerInput()) {
+            return true;
+          }
+        }
       }
     }
     return Boolean(findComposerInput());
@@ -1237,13 +1246,13 @@
     }
 
     input.focus();
+    const targetP = input.querySelector?.('p') || input;
     let applied = false;
     try {
       const selection = globalThis.getSelection?.();
       if (selection) {
         const range = document.createRange();
-        const targetNode = input.querySelector?.('p') || input;
-        range.selectNodeContents(targetNode);
+        range.selectNodeContents(targetP);
         selection.removeAllRanges();
         selection.addRange(range);
       }
@@ -1259,28 +1268,43 @@
     const currentTxt = (input.textContent || '').trim();
     const expectedCheck = text ? currentTxt.includes(text.slice(0, 18).trim()) : currentTxt === '';
     if (!applied || !expectedCheck) {
-      if (input.classList?.contains('ProseMirror') || input.querySelector?.('p')) {
-        const para = document.createElement('p');
-        if (text) {
-          para.textContent = text;
-        } else {
-          para.appendChild(document.createElement('br'));
-        }
-        input.replaceChildren(para);
-      } else {
-        input.textContent = text;
-      }
-      input.dispatchEvent(
+      // Dispatch beforeinput BEFORE mutating ProseMirror's existing <p> node so unfocused tabs keep selection state
+      targetP.dispatchEvent(
         new InputEvent('beforeinput', {
           bubbles: true,
           cancelable: true,
+          composed: true,
           inputType: text ? 'insertText' : 'deleteContentBackward',
           data: text || null,
         })
       );
-      input.dispatchEvent(
+      if (input.classList?.contains('ProseMirror') && input.querySelector?.('p')) {
+        const p = input.querySelector('p');
+        if (text) {
+          const tn = document.createTextNode(text);
+          p.replaceChildren(tn);
+          try {
+            const sel = globalThis.getSelection?.();
+            if (sel) {
+              const r = document.createRange();
+              r.setStart(tn, tn.nodeValue.length);
+              r.collapse(true);
+              sel.removeAllRanges();
+              sel.addRange(r);
+            }
+          } catch {
+            // ignore selection error
+          }
+        } else {
+          p.replaceChildren(document.createElement('br'));
+        }
+      } else {
+        input.textContent = text;
+      }
+      targetP.dispatchEvent(
         new InputEvent('input', {
           bubbles: true,
+          composed: true,
           inputType: text ? 'insertText' : 'deleteContentBackward',
           data: text || null,
         })
@@ -1316,86 +1340,110 @@
 
     const cmdRegex =
       command === 'video'
-        ? /^\/?v[ií]deo\b/i
+        ? /(?:^|\s)\/?v[ií]deo\b/i
         : command === 'animate'
-          ? /^\/?(?:animate|animar)\b/i
-          : /^\/?(?:image|imagen)\b/i;
+          ? /(?:^|\s)\/?(?:animate|animar)\b/i
+          : /(?:^|\s)\/?(?:image|imagen)\b/i;
+
+    // 1. Check if Flow renders a clickable quick-command chip/button (works with zero window focus!)
+    const quickChip = Array.from(
+      document.querySelectorAll('button, [role="button"], mat-chip, mat-chip-option')
+    ).find((el) => {
+      if (el.closest('flow-grid-tile-container, .direct-command-chip')) return false;
+      const txt = (el.textContent || el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+      return (
+        new RegExp(`(?:^|\\s)/${command}\\b`, 'i').test(txt) ||
+        (command === 'video' && /^(?:videocam\s+)?(?:create\s+(?:a\s+)?video|crear\s+(?:un\s+)?v[ií]deo|\/video)$/i.test(txt))
+      );
+    });
+    if (quickChip) {
+      clickAngularControl(quickChip);
+      for (let t = 0; t < 10; t += 1) {
+        await sleepMs(120);
+        if (hasActiveDirectCommandChip(command)) return true;
+      }
+    }
+
+    // 2. Check if Flow has a "/" or "+" command menu button inside the composer bar
+    const slashMenuTrigger = Array.from(
+      document.querySelectorAll(
+        'button[aria-label*="command" i], button[aria-label*="comando" i], button[aria-label*="slash" i], button[aria-label*="tools" i], button[aria-label*="herramientas" i]'
+      )
+    ).find((b) => !b.closest('.direct-command-chip') && isElementVisibleInViewport(b, 12, 12));
+    if (slashMenuTrigger) {
+      clickAngularControl(slashMenuTrigger);
+      await sleepMs(220);
+    }
 
     const findSlashMenuOption = () => {
       const options = Array.from(
         document.querySelectorAll(
-          '[role="listbox"] [role="option"], .cdk-overlay-pane [role="option"], [role="menu"] [role="menuitem"], .cdk-overlay-pane button, [class*="command-menu" i] button, [class*="slash" i] [role="option"]'
+          '[role="listbox"] [role="option"], .cdk-overlay-pane [role="option"], [role="menu"] [role="menuitem"], .cdk-overlay-pane [role="menuitemradio"], .cdk-overlay-pane button, [class*="command" i] [role="option"], [class*="command" i] button, [class*="slash" i] [role="option"]'
         )
-      ).filter((el) => !el.closest('.direct-command-chip') && isElementVisibleInViewport(el, 16, 12));
+      ).filter((el) => !el.closest('.direct-command-chip'));
       return (
         options.find((opt) => {
-          const txt = (opt.textContent || opt.getAttribute('aria-label') || '').trim();
-          return txt.startsWith('/') && cmdRegex.test(txt);
+          const txt = (opt.textContent || opt.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+          return txt.includes(`/${command}`) || (txt.includes('/') && cmdRegex.test(txt));
         }) ||
         options.find((opt) => {
-          const txt = (opt.textContent || opt.getAttribute('aria-label') || '').toLowerCase();
-          return txt.includes(`/${command}`);
+          if (!opt.closest('.cdk-overlay-pane, [role="listbox"], [role="menu"]')) return false;
+          const txt = (opt.textContent || opt.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+          return cmdRegex.test(txt) && !/deprecated|lower\s+priority/i.test(txt);
         }) ||
         null
       );
     };
 
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-      const input = findComposerInput();
-      if (!input) return false;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      let cmdOption = findSlashMenuOption();
+      if (!cmdOption) {
+        const input = findComposerInput();
+        if (!input) return false;
 
-      triggerRealClick(input);
-      input.focus();
-      setEditableText(input, '');
-      await sleepMs(120);
+        triggerRealClick(input);
+        input.focus();
+        setEditableText(input, '');
+        await sleepMs(100);
 
-      // Place collapsed caret inside ProseMirror's inner <p> before typing '/'
-      try {
-        const sel = globalThis.getSelection?.();
-        if (sel) {
-          const targetP = input.querySelector?.('p') || input;
-          const r = document.createRange();
-          r.selectNodeContents(targetP);
-          r.collapse(true);
-          sel.removeAllRanges();
-          sel.addRange(r);
+        const targetEl = input.querySelector?.('p') || input;
+        const typed = attempt === 0 ? '/' : attempt === 1 ? `/${command}` : `/${command} `;
+        targetEl.dispatchEvent(
+          new KeyboardEvent('keydown', { key: '/', code: 'Slash', keyCode: 191, which: 191, bubbles: true, cancelable: true })
+        );
+        targetEl.dispatchEvent(
+          new KeyboardEvent('keypress', { key: '/', code: 'Slash', keyCode: 47, which: 47, bubbles: true, cancelable: true })
+        );
+        setEditableText(input, typed);
+        targetEl.dispatchEvent(
+          new KeyboardEvent('keyup', { key: '/', code: 'Slash', keyCode: 191, which: 191, bubbles: true, cancelable: true })
+        );
+
+        for (let t = 0; t < 14 && !cmdOption; t += 1) {
+          await sleepMs(120);
+          if (hasActiveDirectCommandChip(command)) return true;
+          cmdOption = findSlashMenuOption();
         }
-      } catch {
-        // ignore selection error
-      }
-
-      const typed = attempt === 0 ? '/' : `/${command}`;
-      input.dispatchEvent(
-        new KeyboardEvent('keydown', { key: '/', code: 'Slash', bubbles: true, cancelable: true })
-      );
-      setEditableText(input, typed);
-      input.dispatchEvent(
-        new KeyboardEvent('keyup', { key: '/', code: 'Slash', bubbles: true, cancelable: true })
-      );
-
-      let cmdOption = null;
-      for (let t = 0; t < 15 && !cmdOption; t += 1) {
-        await sleepMs(120);
-        if (hasActiveDirectCommandChip(command)) return true;
-        cmdOption = findSlashMenuOption();
       }
 
       if (cmdOption) {
         clickAngularControl(cmdOption);
       } else {
-        // Fallback: press Enter/Tab on highlighted ProseMirror slash suggestion
-        input.dispatchEvent(
-          new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true })
+        const input = findComposerInput();
+        const targetEl = input?.querySelector?.('p') || input || document.body;
+        const keyName = attempt === 1 ? 'Tab' : 'Enter';
+        targetEl.dispatchEvent(
+          new KeyboardEvent('keydown', { key: keyName, code: keyName, bubbles: true, cancelable: true })
         );
-        input.dispatchEvent(
-          new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true })
+        targetEl.dispatchEvent(
+          new KeyboardEvent('keyup', { key: keyName, code: keyName, bubbles: true, cancelable: true })
         );
       }
 
-      for (let t = 0; t < 12; t += 1) {
+      for (let t = 0; t < 10; t += 1) {
         await sleepMs(120);
         if (hasActiveDirectCommandChip(command)) {
-          await sleepMs(200);
+          await sleepMs(180);
           return true;
         }
       }
@@ -1409,21 +1457,31 @@
     await closeDockedAgentPanelIfOpen();
 
     const agentFirst = isAgentFirstComposer();
+    let chipReady = false;
     if (agentFirst) {
-      const chipReady = await ensureAgentFirstDirectCommand(intent);
-      if (!chipReady) {
-        return {
-          ok: false,
-          error:
-            'Could not activate /video direct command chip in Google Flow composer; refusing to fall back to conversational Omni Agent (12 credits).',
-        };
-      }
+      chipReady = await ensureAgentFirstDirectCommand(intent);
     } else {
       await ensureManualComposerMode();
     }
     await nextAnimationFrame();
 
-    const handledByOverlay = await configureAngularSettingsOverlay(intent, agentFirst);
+    // If .settings-trigger-button is already present (e.g. classic composer or persistent direct mode), allow configuring it directly
+    const handledByOverlay = await configureAngularSettingsOverlay(intent, agentFirst && chipReady);
+
+    if (agentFirst && !chipReady && !handledByOverlay) {
+      const onProject = /\/project\//i.test(globalThis.location?.pathname || '');
+      const hasSettings = Boolean(document.querySelector('.settings-trigger-button, button[aria-label="Settings trigger" i]'));
+      const hasAgentPanel = Boolean(document.querySelector('flow-agent-panel'));
+      const visibleBtns = Array.from(document.querySelectorAll('button'))
+        .map((b) => (b.getAttribute('aria-label') || b.textContent || '').replace(/\s+/g, ' ').trim())
+        .filter((s) => s.length > 0 && s.length < 40)
+        .slice(0, 12)
+        .join(' | ');
+      return {
+        ok: false,
+        error: `Direct /${intent.mediaType === 'image' ? 'image' : 'video'} mode is not active (onProject=${onProject}, settingsBtn=${hasSettings}, agentPanel=${hasAgentPanel},focused=${document.hasFocus()}, buttons=[${visibleBtns}]). Type /video once in the Flow prompt box or keep a Flow project open.`,
+      };
+    }
 
     if (!handledByOverlay) {
       // Legacy / flat DOM controls fallback
