@@ -23,6 +23,7 @@ import {
   validateAgentIntent,
 } from './protocol.js';
 
+const SW_BUILD = '0.1.1';
 const HEARTBEAT_ALARM = 'flowbeam-heartbeat';
 const BURST_WINDOW_MS = 10 * 60 * 1_000;
 const CHECKPOINT_TIMEOUT_MS = 120_000;
@@ -968,6 +969,7 @@ async function mintScopedSessionToken(options = {}) {
     };
   }
 
+  const mintedIso = new Date().toISOString();
   const activeSessionMeta = {
     sessionId: typeof data.sessionId === 'string' ? data.sessionId : '',
     tokenPreview:
@@ -981,10 +983,39 @@ async function mintScopedSessionToken(options = {}) {
     expiresAt: isUnexpiring
       ? null
       : data.expiresAt || new Date(Date.now() + ttlSec * 1_000).toISOString(),
-    mintedAt: new Date().toISOString(),
+    mintedAt: mintedIso,
   };
-  await chrome.storage.session.set({ activeSessionMeta });
-  await refreshAndPublishTelemetry();
+  const newSessionEntry = {
+    sessionId: activeSessionMeta.sessionId,
+    tokenPreview: activeSessionMeta.tokenPreview,
+    spentCredits: 0,
+    maxCredits: maxSessionCredits,
+    createdAt: mintedIso,
+    expiresAt: activeSessionMeta.expiresAt,
+    unexpiring: activeSessionMeta.unexpiring,
+    ttlSec,
+  };
+  const { activeSessionsCache = [] } = await chrome.storage.session.get('activeSessionsCache');
+  const prevList = Array.isArray(activeSessionsCache) ? activeSessionsCache : [];
+  const nextCache = [
+    newSessionEntry,
+    ...prevList.filter(
+      (s) =>
+        s &&
+        (newSessionEntry.sessionId
+          ? s.sessionId !== newSessionEntry.sessionId
+          : s.tokenPreview !== newSessionEntry.tokenPreview)
+    ),
+  ];
+  await chrome.storage.session.set({
+    activeSessionMeta,
+    activeSessionsCache: nextCache,
+  });
+
+  const [liveSessions] = await Promise.all([
+    listScopedSessionTokens(),
+    refreshAndPublishTelemetry(),
+  ]);
 
   return {
     ok: true,
@@ -995,6 +1026,7 @@ async function mintScopedSessionToken(options = {}) {
     unexpiring: activeSessionMeta.unexpiring,
     maxSessionCredits,
     ttlSec,
+    activeSessions: liveSessions || nextCache,
   };
 }
 
@@ -1052,9 +1084,10 @@ async function listScopedSessionTokens() {
           expiresAt: head.expiresAt,
           mintedAt: head.createdAt,
         },
+        activeSessionsCache: normalized,
       });
     } else {
-      await chrome.storage.session.remove('activeSessionMeta');
+      await chrome.storage.session.remove(['activeSessionMeta', 'activeSessionsCache']);
     }
     return normalized;
   } catch {
@@ -1088,6 +1121,13 @@ async function revokeSingleSessionToken(rawSessionId) {
     };
   }
 
+  const { activeSessionsCache = [] } = await chrome.storage.session.get('activeSessionsCache');
+  if (Array.isArray(activeSessionsCache)) {
+    await chrome.storage.session.set({
+      activeSessionsCache: activeSessionsCache.filter((s) => s && s.sessionId !== sessionId),
+    });
+  }
+
   await listScopedSessionTokens();
   await refreshAndPublishTelemetry();
   return { ok: true, revoked: true, sessionId };
@@ -1097,7 +1137,7 @@ async function revokeScopedSessionTokens() {
   const config = await getConfig();
   const endpoints = normalizeRelayEndpoints(config.relayUrl);
   if (!endpoints || !config.adminSecret) {
-    await chrome.storage.session.remove('activeSessionMeta');
+    await chrome.storage.session.remove(['activeSessionMeta', 'activeSessionsCache']);
     return { ok: false, error: 'Relay URL or Admin Pairing Secret is not configured.' };
   }
 
@@ -1108,7 +1148,7 @@ async function revokeScopedSessionTokens() {
     },
   });
 
-  await chrome.storage.session.remove('activeSessionMeta');
+  await chrome.storage.session.remove(['activeSessionMeta', 'activeSessionsCache']);
   await refreshAndPublishTelemetry();
 
   if (!resp.ok) {
@@ -1231,6 +1271,7 @@ if (typeof chrome !== 'undefined' && chrome.runtime) {
                 'wsConnectionMeta',
                 'checkpointQueue',
                 'activeSessionMeta',
+                'activeSessionsCache',
                 'activeJitter',
               ]),
             ]);
@@ -1241,6 +1282,9 @@ if (typeof chrome !== 'undefined' && chrome.runtime) {
                   ? 'connecting'
                   : wsEnsure.state || sessionStore.wsConnectionMeta?.state || 'disconnected';
 
+            const cachedMulti = Array.isArray(sessionStore.activeSessionsCache)
+              ? sessionStore.activeSessionsCache
+              : null;
             const fallbackSingle = sessionStore.activeSessionMeta
               ? [
                   {
@@ -1255,10 +1299,13 @@ if (typeof chrome !== 'undefined' && chrome.runtime) {
                   },
                 ]
               : [];
-            const activeSessions = liveSessions ?? fallbackSingle;
+            const activeSessions =
+              liveSessions ??
+              (cachedMulti && cachedMulti.length > 0 ? cachedMulti : fallbackSingle);
 
             sendResponse({
               ok: true,
+              swBuild: SW_BUILD,
               config: {
                 ...config,
                 hasAdminSecret: Boolean(config.adminSecret),

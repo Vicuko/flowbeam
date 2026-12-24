@@ -20,6 +20,15 @@
     </header>
 
     <main class="deck">
+      <div id="sw-update-banner" role="alert" class="alert-banner alert-banner-warn" hidden>
+        <p class="alert-text">
+          Background worker updated on disk — reload once to sync all minted tokens.
+        </p>
+        <button type="button" id="reload-sw-btn" class="btn btn-primary btn-compact">
+          Reload Worker
+        </button>
+      </div>
+
       <!-- Live Flow Account & Credit Telemetry -->
       <section class="card" aria-labelledby="telemetry-heading">
         <div class="card-header">
@@ -197,7 +206,7 @@
               Revoke All
             </button>
           </div>
-          <ul id="active-sessions-list" class="session-list" aria-label="Active session tokens"></ul>
+          <ul id="active-sessions-list" class="session-list" role="list" aria-label="Active session tokens"></ul>
         </div>
       </section>
 

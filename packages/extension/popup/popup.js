@@ -152,7 +152,11 @@ document.addEventListener(
 // FlowBeam Popup State & Controls
 // ============================================================================
 
+const POPUP_BUILD = '0.1.1';
+
 const els = {
+  swUpdateBanner: document.getElementById('sw-update-banner'),
+  reloadSwBtn: document.getElementById('reload-sw-btn'),
   tabStatusPill: document.getElementById('tab-status-pill'),
   wsBadge: document.getElementById('ws-badge'),
   metricAccount: document.getElementById('metric-account'),
@@ -347,8 +351,8 @@ function renderActiveSessions(sessions = []) {
   const liveList = Array.isArray(sessions)
     ? sessions.filter((item) => {
         if (!item) return false;
-        if (item.unexpiring || item.ttlSec === 0) return true;
-        return Boolean(item.expiresAt && formatRemainingWindow(item.expiresAt));
+        if (item.unexpiring || !item.expiresAt) return true;
+        return Boolean(formatRemainingWindow(item.expiresAt));
       })
     : [];
 
@@ -364,7 +368,7 @@ function renderActiveSessions(sessions = []) {
   if (liveList.length === 1) {
     const only = liveList[0];
     const windowTxt =
-      only.unexpiring || only.ttlSec === 0
+      only.unexpiring || !only.expiresAt
         ? 'No expiry'
         : formatRemainingWindow(only.expiresAt) || 'Active';
     els.sessionTtlBadge.textContent = `1 active · ${windowTxt}`;
@@ -393,7 +397,7 @@ function renderActiveSessions(sessions = []) {
     const spent = Number(item.spentCredits) || 0;
     const max = Number(item.maxCredits) || 0;
     const expiryTxt =
-      item.unexpiring || item.ttlSec === 0
+      item.unexpiring || !item.expiresAt
         ? 'No expiry'
         : formatRemainingWindow(item.expiresAt) || 'Expiring';
     metaEl.textContent = `${spent.toLocaleString()} / ${max.toLocaleString()} cr · ${expiryTxt}`;
@@ -434,8 +438,19 @@ function renderActiveSessions(sessions = []) {
 }
 
 function renderPopupState(state) {
-  const { config, telemetry, wsConnectionMeta, checkpointQueue, activeSessionMeta, activeSessions } =
-    state;
+  const {
+    swBuild,
+    config,
+    telemetry,
+    wsConnectionMeta,
+    checkpointQueue,
+    activeSessionMeta,
+    activeSessions,
+  } = state;
+
+  if (els.swUpdateBanner) {
+    els.swUpdateBanner.hidden = swBuild === POPUP_BUILD;
+  }
 
   const tabState = telemetry?.health?.tabState || 'offline';
   els.tabStatusPill.dataset.state = tabState;
@@ -669,6 +684,9 @@ els.mintTokenForm.addEventListener('submit', async (event) => {
     els.mintFeedback.textContent = copied
       ? `Copied to clipboard: ${res.token.slice(0, 14)}... (${res.maxSessionCredits} cr cap, ${ttlLabel})`
       : `Token: ${res.token}`;
+    if (Array.isArray(res.activeSessions) && res.activeSessions.length > 0) {
+      renderActiveSessions(res.activeSessions);
+    }
     await loadState();
   } finally {
     els.mintTokenBtn.disabled = false;
@@ -704,6 +722,12 @@ els.revokeTokenBtn?.addEventListener('click', async () => {
       els.revokeTokenBtn.textContent = prevLabel;
     }
   }
+});
+
+els.reloadSwBtn?.addEventListener('click', () => {
+  els.reloadSwBtn.disabled = true;
+  els.reloadSwBtn.textContent = 'Reloading…';
+  chrome.runtime.reload();
 });
 
 syncCustomDurationControls();
