@@ -27,6 +27,7 @@ import {
   ALLOWED_EXPORT_TIERS,
   ALLOWED_MEDIA_TYPES,
   MAX_PROMPT_LENGTH,
+  MAX_REFERENCE_ASSETS,
   sanitizeAccountTelemetry,
 } from './protocol.mjs';
 
@@ -258,6 +259,17 @@ export const FLOWBEAM_MCP_TOOLS = Object.freeze([
           pattern: '^[A-Za-z0-9_-]{3,80}$',
           description: 'Optional approved start-frame asset identifier.',
         },
+        referenceAssetIds: {
+          type: 'array',
+          minItems: 1,
+          maxItems: MAX_REFERENCE_ASSETS,
+          items: {
+            type: 'string',
+            pattern: '^[A-Za-z0-9_-]{3,80}$',
+          },
+          description:
+            'Optional reference ingredient asset identifiers (1 to 3 project assets for character, set, or style consistency).',
+        },
       },
       required: ['mediaType', 'prompt', 'maxCredits'],
       additionalProperties: false,
@@ -312,6 +324,17 @@ export const FLOWBEAM_MCP_TOOLS = Object.freeze([
           type: 'string',
           pattern: '^[A-Za-z0-9_-]{3,80}$',
           description: 'Optional approved start-frame asset identifier.',
+        },
+        referenceAssetIds: {
+          type: 'array',
+          minItems: 1,
+          maxItems: MAX_REFERENCE_ASSETS,
+          items: {
+            type: 'string',
+            pattern: '^[A-Za-z0-9_-]{3,80}$',
+          },
+          description:
+            'Optional reference ingredient asset identifiers (1 to 3 project assets for character, set, or style consistency).',
         },
       },
       required: ['mediaType', 'prompt', 'maxCredits'],

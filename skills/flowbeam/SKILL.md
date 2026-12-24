@@ -42,10 +42,12 @@ Check the `PreInvocation` banner or call `flow_status` (MCP) / `npx flowbeam sta
   - `"checkpoint"`: Pause for user confirmation after quoting/start-frames before spending credits on final video renders.
   - `"auto"`: Proceed autonomously within the user's requested scope and `sessionBudget.limit`.
 
-### Step 2 — Quote & Storyboard with Low/Zero-Credit Start Frames
-1. Run `flow_quote` (`npx flowbeam quote --type image --prompt "..." --max-credits 0`) to confirm live UI cost before dispatching jobs.
-2. When producing video scenes, generate a start-frame image first using `Nano Banana 2.1` (or an active `0`-credit image tier) so composition and framing are locked before spending video credits.
-3. Capture the returned `assetId` and pass it as `startFrameAssetId` to video generation.
+### Step 2 — Static-First Storyboard Pipeline (`0` Credits -> Anchored Video)
+Never jump straight to blind multi-shot text-to-video when visual continuity matters. Execute the 4-stage **Static-First** pipeline inside the pinned Flow `/project/*` tab:
+1. **Style Bible:** Define a consistent visual prefix (lens, lighting palette, color temperature, framing) shared across all prompts in the project.
+2. **Character & Set Static Anchors (`0` Credits):** Quote (`flow_quote`) and generate (`flow_generate`) clean reference stills of recurring characters, products, and sets using `Nano Banana 2.1` (or an active `0`-credit image tier) with `maxCredits: 0`. Save their returned `assetId` values.
+3. **Per-Shot Static Keyframes (`0` Credits + `referenceAssetIds`):** Generate each shot's exact opening frame (`mediaType: "image"`, `maxCredits: 0`) passing `1..3` anchor IDs via `referenceAssetIds` (CLI: `--ref <id1> --ref <id2>` or `--ref <id1>,<id2>`). Review or iterate at `0` credits until composition and character likeness are locked.
+4. **Anchored Video (`Veo 3.1` + `startFrameAssetId` / `referenceAssetIds`):** Pass the approved shot keyframe as `startFrameAssetId` (`--start-frame <assetId>`)—plus up to `3` optional `referenceAssetIds`—into `flow_quote` / `flow_generate` (`mediaType: "video"`). FlowBeam sweeps the virtualized project grid, attaches the tile(s) into the `/animate` or `/video` composer, verifies the composer attachment chip/thumbnail, and fails closed (`START_FRAME_NOT_FOUND`, `REFERENCE_ASSET_NOT_FOUND`, or `ASSET_ATTACHMENT_FAILED`) if an asset is missing from the current project so credits are never wasted on unanchored renders.
 
 ### Step 3 — Dispatch Budgeted Video Generation
 Call `flow_generate` with an explicit integer `maxCredits` ceiling:
@@ -60,7 +62,10 @@ Call `flow_download_asset` (or `npx flowbeam download <assetId> --out ./output.m
 - Output paths are sandboxed to `cwd`, `os.tmpdir()`, or optional `FLOWBEAM_DOWNLOAD_DIR` with allowlisted media extensions (`UNSAFE_OUTPUT_PATH` on violations).
 - Streamed downloads verify SHA-256 automatically against `X-FlowBeam-Sha256` or intent metadata, discarding temporary files and throwing `INTEGRITY_MISMATCH` on mismatch; confirm the returned byte count and `sha256` digest match expectations.
 
-## 3. Handling Circuit Breakers, Login & CAPTCHA States
+## 3. Background Autonomy, Sticky Pinning & Human Boundaries (`v0.1.12`–`v0.1.13`)
+
+- **Autonomous in Background Tabs:** FlowBeam pins the working `/project/*` tab (`pinnedFlowTabId`) across multi-tab sessions, auto-opens a background Flow tab (`chrome.tabs.create({ active: false })`) using `pinnedFlowProjectUrl` when zero Flow tabs are open in an awake Chrome profile, and executes unfocused `/image`, `/video`, and `/animate` intents without stealing window focus.
+- **Human-Only Boundaries (Never Bypass):** Initial Google login (`login_required`), visible anti-bot challenges (`captcha_paused`), `Checkpoint` popup spend approvals, `circuit_open` resets, closed Chrome / sleeping desktop host, and interactive Scene Builder timeline extension (`extendAssetId` is not automated; chain shots via `0`-credit keyframes + `startFrameAssetId`).
 
 | `health.tabState` | Required Agent Action |
 | :--- | :--- |
@@ -68,8 +73,9 @@ Call `flow_download_asset` (or `npx flowbeam download <assetId> --out ./output.m
 | `captcha_paused` | **STOP immediately.** Never attempt to solve or bypass the challenge. Tell the user to complete the verification prompt directly in their local `https://flow.google.com/` Chrome tab. |
 | `login_required` | **STOP immediately.** Ask the user to sign back into `https://flow.google.com/` in their local isolated Chrome profile. |
 | `circuit_open` | **STOP immediately.** Two consecutive `403` strikes tripped the anti-ban circuit breaker. Ask the user to inspect the extension popup on their local Chrome tab before resetting. |
-| `offline` | **STOP generation calls.** Ask the user to open `https://flow.google.com/` with the FlowBeam MV3 extension active so the outbound WebSocket reconnects. |
+| `offline` | If `flow_status` reports `offline`, non-status calls (`flow_quote` / `flow_list_assets`) can auto-open a background Flow tab if Chrome is running; if `FLOW_TAB_OFFLINE` persists, ask the user to ensure Chrome is open with the FlowBeam extension active. |
 
 ## 4. Zero-Trust Schema Guardrails
 
-`validateAgentIntent` rejects any payload containing executable or scraping fields (`script`, `eval`, `code`, `selector`, `xpath`, `cookies`, `url`). Always send strictly typed intents (`flow_status`, `flow_quote`, `flow_generate`, `flow_list_assets`, `flow_download_asset`) with alphanumeric `assetId` values matching `/^[A-Za-z0-9_-]{3,80}$/`.
+`validateAgentIntent` rejects any payload containing executable or scraping fields (`script`, `eval`, `code`, `selector`, `xpath`, `cookies`, `url`). Always send strictly typed intents (`flow_status`, `flow_quote`, `flow_generate`, `flow_list_assets`, `flow_download_asset`) with alphanumeric `assetId` / `startFrameAssetId` / `referenceAssetIds` (`1..3` max) values matching `/^[A-Za-z0-9_-]{3,80}$/`.
+

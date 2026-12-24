@@ -34,8 +34,8 @@ const HELP_TEXT = `FlowBeam v0.1.0 — Zero-trust Google Flow CLI & MCP Bridge
 
 Usage:
   flowbeam status [--json | --one-line]
-  flowbeam quote --type <image|video> --prompt <text> --max-credits <n> [--model <name>] [--aspect <ratio>] [--duration <sec>] [--start-frame <assetId>] [--json]
-  flowbeam generate --type <image|video> --prompt <text> --max-credits <n> [--model <name>] [--aspect <ratio>] [--duration <sec>] [--start-frame <assetId>] [--json]
+  flowbeam quote --type <image|video> --prompt <text> --max-credits <n> [--model <name>] [--aspect <ratio>] [--duration <sec>] [--start-frame <assetId>] [--ref <assetId>] [--json]
+  flowbeam generate --type <image|video> --prompt <text> --max-credits <n> [--model <name>] [--aspect <ratio>] [--duration <sec>] [--start-frame <assetId>] [--ref <assetId>] [--json]
   flowbeam assets [--limit <n>] [--json]
   flowbeam download <assetId> --out <file> [--tier <270p_gif|720p_original|1080p_upscaled|4k_upscaled_paid>] [--allow-paid-4k] [--json]
   flowbeam mcp
@@ -52,7 +52,7 @@ function printHelp() {
   process.stdout.write(HELP_TEXT);
 }
 
-function parseCliArgs(argv) {
+export function parseCliArgs(argv) {
   return parseArgs({
     args: argv,
     allowPositionals: true,
@@ -72,6 +72,7 @@ function parseCliArgs(argv) {
       duration: { type: 'string' },
       'duration-sec': { type: 'string' },
       'start-frame': { type: 'string' },
+      ref: { type: 'string', multiple: true },
       limit: { type: 'string', short: 'l' },
       out: { type: 'string', short: 'o' },
       tier: { type: 'string' },
@@ -90,7 +91,7 @@ function toOptionalInt(raw, flagName) {
   return parsed;
 }
 
-function buildGenerationParams(values) {
+export function buildGenerationParams(values) {
   const mediaType = values.type ?? values['media-type'];
   const prompt = typeof values.prompt === 'string' ? values.prompt : '';
   const maxCreditsRaw = values['max-credits'];
@@ -102,6 +103,21 @@ function buildGenerationParams(values) {
   const durationSec = toOptionalInt(values.duration ?? values['duration-sec'], '--duration');
   const startFrameAssetId = typeof values['start-frame'] === 'string' ? values['start-frame'] : undefined;
 
+  let referenceAssetIds;
+  if (values.ref !== undefined) {
+    const rawRefs = Array.isArray(values.ref) ? values.ref : [values.ref];
+    if (rawRefs.some((entry) => typeof entry !== 'string' || !entry.trim())) {
+      throw new Error('--ref <assetId> requires a non-empty asset identifier.');
+    }
+    referenceAssetIds = rawRefs
+      .flatMap((entry) => entry.split(','))
+      .map((item) => item.trim())
+      .filter(Boolean);
+    if (referenceAssetIds.length === 0) {
+      throw new Error('--ref <assetId> requires at least one asset identifier.');
+    }
+  }
+
   return {
     mediaType: typeof mediaType === 'string' ? mediaType : '',
     prompt,
@@ -110,6 +126,7 @@ function buildGenerationParams(values) {
     ...(typeof aspectRatio === 'string' ? { aspectRatio } : {}),
     ...(durationSec !== undefined ? { durationSec } : {}),
     ...(startFrameAssetId ? { startFrameAssetId } : {}),
+    ...(referenceAssetIds ? { referenceAssetIds } : {}),
   };
 }
 
@@ -289,7 +306,18 @@ async function main(argv = process.argv.slice(2)) {
   throw new Error(`Unknown command "${command}". Run "flowbeam --help" for usage.`);
 }
 
-main().catch((err) => {
-  process.stderr.write(`Error: ${redactSecrets(err?.message || 'FlowBeam command failed')}\n`);
-  process.exitCode = 1;
-});
+function isDirectCliInvocation() {
+  if (!process.argv[1]) return false;
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(__filename);
+  } catch {
+    return path.resolve(process.argv[1]) === __filename;
+  }
+}
+
+if (isDirectCliInvocation()) {
+  main().catch((err) => {
+    process.stderr.write(`Error: ${redactSecrets(err?.message || 'FlowBeam command failed')}\n`);
+    process.exitCode = 1;
+  });
+}

@@ -31,6 +31,7 @@ export const DEFAULT_JITTER_RANGE_MS = Object.freeze({ minMs: 15_000, maxMs: 35_
 export const MAX_BURST_10M = 5;
 export const MAX_CONSECUTIVE_403_STRIKES = 2;
 export const MAX_PROMPT_LENGTH = 4_000;
+export const MAX_REFERENCE_ASSETS = 3;
 export const DEFAULT_SESSION_TTL_SEC = 14_400; // 4h default
 export const MAX_SESSION_TTL_SEC = 31_536_000; // 365d max custom TTL (0 = unexpiring)
 
@@ -203,6 +204,37 @@ export function validateAgentIntent(payload) {
     }
   }
 
+  let referenceAssetIds;
+  if (payload.referenceAssetIds !== undefined) {
+    if (
+      !Array.isArray(payload.referenceAssetIds) ||
+      payload.referenceAssetIds.length < 1 ||
+      payload.referenceAssetIds.length > MAX_REFERENCE_ASSETS
+    ) {
+      return {
+        ok: false,
+        error: `referenceAssetIds must be an array of 1 to ${MAX_REFERENCE_ASSETS} safe alphanumeric identifiers.`,
+      };
+    }
+    referenceAssetIds = [];
+    for (const rawRef of payload.referenceAssetIds) {
+      if (typeof rawRef !== 'string') {
+        return {
+          ok: false,
+          error: 'Each referenceAssetIds entry must be a safe alphanumeric identifier.',
+        };
+      }
+      const cleanRef = rawRef.trim();
+      if (!/^[A-Za-z0-9_-]{3,80}$/.test(cleanRef)) {
+        return {
+          ok: false,
+          error: 'Each referenceAssetIds entry must be a safe alphanumeric identifier.',
+        };
+      }
+      referenceAssetIds.push(cleanRef);
+    }
+  }
+
   return {
     ok: true,
     intent: {
@@ -214,6 +246,7 @@ export function validateAgentIntent(payload) {
       ...(aspectRatio ? { aspectRatio } : {}),
       ...(durationSec ? { durationSec } : {}),
       ...(startFrameAssetId ? { startFrameAssetId } : {}),
+      ...(referenceAssetIds ? { referenceAssetIds } : {}),
     },
   };
 }

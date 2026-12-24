@@ -10,6 +10,7 @@ import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 
+import { buildGenerationParams, parseCliArgs } from '../bin/flowbeam.mjs';
 import {
   FlowBeamClient,
   FlowBeamError,
@@ -17,7 +18,7 @@ import {
   redactSecrets,
 } from '../src/client.mjs';
 import { MCP_PROTOCOL_VERSION, STATUS_RESOURCE_URI, startMcpStdioServer } from '../src/mcp-stdio.mjs';
-import { generateSecureToken } from '../src/protocol.mjs';
+import { MAX_REFERENCE_ASSETS, generateSecureToken } from '../src/protocol.mjs';
 
 const execFileAsync = promisify(execFile);
 const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url));
@@ -358,6 +359,104 @@ describe('FlowBeam Client, CLI, PreInvocation Hook & Stdio MCP Bridge', () => {
       assert.equal(parsed.planTier, 'ULTRA');
     });
 
+    it('parses repeatable and comma-separated --ref flags in bin/flowbeam.mjs and enforces <= 3 cap & traversal rejection', async () => {
+      const env = {
+        ...process.env,
+        FLOWBEAM_RELAY_URL: baseUrl,
+        FLOWBEAM_RELAY_TOKEN: validToken,
+      };
+
+      // Unit check on parseCliArgs + buildGenerationParams
+      const parsedMixed = parseCliArgs([
+        'generate',
+        '--type',
+        'video',
+        '--prompt',
+        'Anchored shot',
+        '--max-credits',
+        '20',
+        '--start-frame',
+        'kf_shot_01',
+        '--ref',
+        'anchor_char_01, anchor_set_02',
+        '--ref',
+        'anchor_prop_03',
+      ]);
+      const builtParams = buildGenerationParams(parsedMixed.values);
+      assert.equal(builtParams.startFrameAssetId, 'kf_shot_01');
+      assert.deepEqual(builtParams.referenceAssetIds, [
+        'anchor_char_01',
+        'anchor_set_02',
+        'anchor_prop_03',
+      ]);
+
+      // End-to-end CLI quote with repeatable + comma-separated --ref flags
+      const { stdout: quoteJson } = await execFileAsync(
+        process.execPath,
+        [
+          CLI_BIN,
+          'quote',
+          '--type',
+          'image',
+          '--prompt',
+          'Keyframe anchored to character and set references',
+          '--max-credits',
+          '0',
+          '--ref',
+          'fbm_image_char01',
+          '--ref',
+          'fbm_image_set02,fbm_image_prop03',
+          '--json',
+        ],
+        { cwd: REPO_ROOT, env }
+      );
+      const quoteRes = JSON.parse(quoteJson);
+      assert.equal(quoteRes.ok, true);
+      assert.deepEqual(state.lastIntent.referenceAssetIds, [
+        'fbm_image_char01',
+        'fbm_image_set02',
+        'fbm_image_prop03',
+      ]);
+
+      // Reject > 3 references via CLI exit code != 0
+      const overCapRun = await spawnScriptWithStdin(
+        CLI_BIN,
+        [
+          'generate',
+          '--type',
+          'image',
+          '--prompt',
+          'Over 3 ingredients',
+          '--max-credits',
+          '0',
+          '--ref',
+          'ref_1,ref_2,ref_3,ref_4',
+        ],
+        { env }
+      );
+      assert.notEqual(overCapRun.code, 0);
+      assert.match(overCapRun.stderr, /1 to 3/);
+
+      // Reject traversal in --ref via CLI exit code != 0
+      const traversalRun = await spawnScriptWithStdin(
+        CLI_BIN,
+        [
+          'generate',
+          '--type',
+          'video',
+          '--prompt',
+          'Traversal ref',
+          '--max-credits',
+          '10',
+          '--ref',
+          '../etc/passwd',
+        ],
+        { env }
+      );
+      assert.notEqual(traversalRun.code, 0);
+      assert.match(traversalRun.stderr, /alphanumeric/);
+    });
+
     it('runs scripts/pre-invocation-status.mjs with live banner (CLI & JSON hook modes) and fail-open timeout', async () => {
       const liveEnv = {
         ...process.env,
@@ -476,7 +575,7 @@ describe('FlowBeam Client, CLI, PreInvocation Hook & Stdio MCP Bridge', () => {
       // Notification must not produce an output frame or break subsequent requests
       input.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
 
-      // 2. tools/list
+      // 2. tools/list (including referenceAssetIds schema validation)
       const listRes = await sendRequest(2, 'tools/list', {});
       const toolNames = listRes.result.tools.map((tool) => tool.name);
       assert.deepEqual(toolNames, [
@@ -487,7 +586,16 @@ describe('FlowBeam Client, CLI, PreInvocation Hook & Stdio MCP Bridge', () => {
         'flow_download_asset',
       ]);
 
-      // 3. tools/call -> flow_quote & flow_generate (confirming _telemetry credit balance updates!)
+      for (const genToolName of ['flow_quote', 'flow_generate']) {
+        const schema = listRes.result.tools.find((tool) => tool.name === genToolName)?.inputSchema;
+        assert.ok(schema?.properties?.referenceAssetIds, `Missing referenceAssetIds in ${genToolName}`);
+        assert.equal(schema.properties.referenceAssetIds.type, 'array');
+        assert.equal(schema.properties.referenceAssetIds.minItems, 1);
+        assert.equal(schema.properties.referenceAssetIds.maxItems, MAX_REFERENCE_ASSETS);
+        assert.equal(schema.properties.referenceAssetIds.items.pattern, '^[A-Za-z0-9_-]{3,80}$');
+      }
+
+      // 3. tools/call -> flow_quote & flow_generate (confirming startFrameAssetId, referenceAssetIds & _telemetry!)
       const creditsBeforeGen = state.remainingCredits;
       const quoteCall = await sendRequest(3, 'tools/call', {
         name: 'flow_quote',
@@ -496,11 +604,29 @@ describe('FlowBeam Client, CLI, PreInvocation Hook & Stdio MCP Bridge', () => {
           prompt: 'Aerial tracking shot over alpine fjord at sunrise',
           maxCredits: 25,
           model: 'Veo 3.1 - Lite',
+          startFrameAssetId: 'fbm_image_kf01',
+          referenceAssetIds: ['fbm_image_char01', 'fbm_image_set01'],
         },
       });
       assert.equal(quoteCall.result.isError, false);
+      assert.equal(state.lastIntent.startFrameAssetId, 'fbm_image_kf01');
+      assert.deepEqual(state.lastIntent.referenceAssetIds, ['fbm_image_char01', 'fbm_image_set01']);
       assert.match(quoteCall.result.content[0].text, /estimated 10 cr/);
       assert.equal(quoteCall.result.structuredContent._telemetry.flowCredits.remaining, creditsBeforeGen);
+
+      // Invalid referenceAssetIds (>3 items) returns structured MCP tool error without hitting network
+      const badRefsCall = await sendRequest(31, 'tools/call', {
+        name: 'flow_generate',
+        arguments: {
+          mediaType: 'image',
+          prompt: '4 references rejected',
+          maxCredits: 0,
+          referenceAssetIds: ['ref_a', 'ref_b', 'ref_c', 'ref_d'],
+        },
+      });
+      assert.equal(badRefsCall.result.isError, true);
+      assert.equal(badRefsCall.result.structuredContent.code, 'INVALID_INTENT');
+      assert.match(badRefsCall.result.structuredContent.error, /1 to 3/);
 
       const genCall = await sendRequest(4, 'tools/call', {
         name: 'flow_generate',

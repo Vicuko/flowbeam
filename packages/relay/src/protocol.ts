@@ -49,6 +49,7 @@ export const ASSET_ID_PATTERN = /^[A-Za-z0-9_-]{3,80}$/;
 export const MAX_BURST_10M = 5;
 export const MAX_CONSECUTIVE_403_STRIKES = 2;
 export const MAX_PROMPT_LENGTH = 4_000;
+export const MAX_REFERENCE_ASSETS = 3;
 export const MAX_SESSION_TTL_SEC = 31_536_000;
 export const DEFAULT_SESSION_TTL_SEC = 14_400;
 export const DEFAULT_MAX_SESSION_CREDITS = 200;
@@ -113,6 +114,7 @@ export type ValidatedIntent =
       aspectRatio?: AspectRatio;
       durationSec?: number;
       startFrameAssetId?: string;
+      referenceAssetIds?: string[];
     };
 
 export type IntentValidationResult =
@@ -587,6 +589,37 @@ export function validateAgentIntent(payload: unknown): IntentValidationResult {
     }
   }
 
+  let referenceAssetIds: string[] | undefined;
+  if (record.referenceAssetIds !== undefined) {
+    if (
+      !Array.isArray(record.referenceAssetIds) ||
+      record.referenceAssetIds.length < 1 ||
+      record.referenceAssetIds.length > MAX_REFERENCE_ASSETS
+    ) {
+      return {
+        ok: false,
+        error: `referenceAssetIds must be an array of 1 to ${MAX_REFERENCE_ASSETS} safe alphanumeric identifiers.`,
+      };
+    }
+    referenceAssetIds = [];
+    for (const rawRef of record.referenceAssetIds) {
+      if (typeof rawRef !== "string") {
+        return {
+          ok: false,
+          error: "Each referenceAssetIds entry must be a safe alphanumeric identifier.",
+        };
+      }
+      const cleanRef = rawRef.trim();
+      if (!ASSET_ID_PATTERN.test(cleanRef)) {
+        return {
+          ok: false,
+          error: "Each referenceAssetIds entry must be a safe alphanumeric identifier.",
+        };
+      }
+      referenceAssetIds.push(cleanRef);
+    }
+  }
+
   return {
     ok: true,
     intent: {
@@ -598,6 +631,7 @@ export function validateAgentIntent(payload: unknown): IntentValidationResult {
       ...(aspectRatio !== undefined ? { aspectRatio } : {}),
       ...(durationSec !== undefined ? { durationSec } : {}),
       ...(startFrameAssetId !== undefined ? { startFrameAssetId } : {}),
+      ...(referenceAssetIds !== undefined ? { referenceAssetIds } : {}),
     },
   };
 }

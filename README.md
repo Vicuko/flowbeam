@@ -159,9 +159,9 @@ Agents make poor media-generation decisions when flying blind on remaining month
 | Tool | Credits | Required Arguments | Optional Arguments & Behavior |
 | :--- | :---: | :--- | :--- |
 | `flow_status` | `0` | *(none)* | Returns live sanitized account, credit, budget, model cost, and tab health snapshot. |
-| `flow_quote` | `0` | `mediaType` (`image` \| `video`), `prompt` (`<=4000` chars), `maxCredits` (`0..500`) | `model`, `aspectRatio` (`9:16` \| `16:9` \| `1:1` \| `4:5`), `durationSec` (`3..15`), `startFrameAssetId`. Verifies live DOM credit cost without generating. |
-| `flow_generate` | Model cost | `mediaType` (`image` \| `video`), `prompt` (`<=4000` chars), `maxCredits` (`0..500`) | `model` (defaults: `Nano Banana 2.1` for image, `Veo 3.1 - Lite` for video), `aspectRatio`, `durationSec`, `startFrameAssetId`. Enforces session/daily caps + `15–35s` CSPRNG jitter. |
-| `flow_list_assets` | `0` | *(none)* | `limit` (`1..100`, default `20`). Lists visible generated assets in the active Flow project. |
+| `flow_quote` | `0` | `mediaType` (`image` \| `video`), `prompt` (`<=4000` chars), `maxCredits` (`0..500`) | `model`, `aspectRatio` (`9:16` \| `16:9` \| `1:1` \| `4:5`), `durationSec` (`3..15`), `startFrameAssetId`, `referenceAssetIds` (`1..3` project asset IDs). Attaches canvas frames/ingredients and verifies live DOM credit cost without generating. |
+| `flow_generate` | Model cost | `mediaType` (`image` \| `video`), `prompt` (`<=4000` chars), `maxCredits` (`0..500`) | `model` (defaults: `Nano Banana 2.1` for image, `Veo 3.1 - Lite` for video), `aspectRatio`, `durationSec`, `startFrameAssetId`, `referenceAssetIds` (`1..3` project asset IDs). Fails closed (`START_FRAME_NOT_FOUND` / `REFERENCE_ASSET_NOT_FOUND`) if an anchor asset is missing, and enforces session/daily caps + `15–35s` CSPRNG jitter. |
+| `flow_list_assets` | `0` | *(none)* | `limit` (`1..100`, default `20`). Sweeps the virtualized project grid and lists generated assets in the pinned Flow project. |
 | `flow_download_asset` | `0` *(default)* | `assetId` (`/^[A-Za-z0-9_-]{3,80}$/`) | `exportTier`: **`1080p_upscaled` (`0` credits, default)**, `720p_original` (`0` cr), `270p_gif` (`0` cr), or `4k_upscaled_paid` (`50` cr — blocked unless `allowPaid4k: true`). |
 
 ### CLI Commands (`npx flowbeam <command>`)
@@ -173,10 +173,14 @@ flowbeam status [--json | --one-line]
 # Verify exact live credit cost in Flow UI without spending credits
 flowbeam quote --type video --prompt "Macro espresso crema swirl, warm studio lighting" --max-credits 20 --model "Veo 3.1 - Lite"
 
-# Execute a budget-guarded generation job
-flowbeam generate --type image --prompt "Minimalist glass prism refracting cyan light" --max-credits 10 --aspect 16:9
+# Generate 0-credit static character/set anchor images, then compose a shot keyframe with --ref
+flowbeam generate --type image --prompt "35mm tungsten studio portrait of lead barista in denim apron" --max-credits 0 --model "Nano Banana 2.1" --aspect 9:16
+flowbeam generate --type image --prompt "Medium shot of barista pouring latte art at marble counter" --max-credits 0 --ref fbm_image_a1b2c3d4 --ref fbm_image_e5f6a7b8 --aspect 9:16
 
-# List recent assets in the active Flow tab
+# Animate an approved static keyframe into video with fail-closed startFrameAssetId attachment
+flowbeam generate --type video --prompt "Slow push-in as steam rises from the cup, subtle natural hand motion" --max-credits 20 --model "Veo 3.1 - Lite" --start-frame fbm_image_99887766 --aspect 9:16
+
+# List recent assets in the pinned Flow project tab
 flowbeam assets --limit 20
 
 # Stream an asset to disk with SHA-256 integrity verification (defaults to 0-credit 1080p_upscaled)
@@ -188,6 +192,32 @@ flowbeam mcp
 # Display 3-step setup guide and optionally copy .env.example
 flowbeam init
 ```
+
+---
+
+## Recommended Static-First Multi-Shot Pipeline (`0-Credit` Anchors -> `Veo 3.1`)
+
+Text-only multi-clip video generation suffers from character drift, lighting shifts, and wasted retry credits. FlowBeam `v0.1.12`–`v0.1.13` enables a deterministic **Static Images First -> Video** pipeline inside a single pinned `/project/*` workspace:
+
+1. **Style Bible (Prompt Prefix):** Lock lens focal length, color temperature, film stock/lighting palette, and camera movement vocabulary once per project.
+2. **Character & Set Static Anchors (`Nano Banana 2.1`, `0` Credits):** Generate standalone reference stills of recurring characters, props, and environments at `maxCredits: 0`. Record their `assetId` values from `flow_generate` / `flow_list_assets`.
+3. **Per-Shot Static Keyframes (`0` Credits + `referenceAssetIds`):** Generate each shot's opening frame via `flow_generate` (`mediaType: "image"`, `maxCredits: 0`) passing `referenceAssetIds` (`--ref <id>`, `1..3` ingredients) so every shot shares identical character faces, wardrobe, and set geometry before spending a single video credit.
+4. **Anchored Image-to-Video (`Veo 3.1` + `startFrameAssetId` / `referenceAssetIds`):** Animate approved keyframes via `flow_generate` (`mediaType: "video"`) with `startFrameAssetId` (`--start-frame <id>`) and optional `referenceAssetIds` (`<= 3`). FlowBeam locates each tile across Flow's virtualized scroll grid, attaches it into the `/animate` or `/video` composer, verifies the composer attachment chip/thumbnail, and fails closed (`START_FRAME_NOT_FOUND` / `REFERENCE_ASSET_NOT_FOUND` / `ASSET_ATTACHMENT_FAILED`) rather than risking unanchored credit spend.
+
+---
+
+## Background Tab Autonomy & Human Boundaries (`v0.1.12`–`v0.1.13`)
+
+| Capability / Boundary | Execution Mode | Behavior |
+| :--- | :---: | :--- |
+| **Sticky `/project/*` Tab Pinning (`pinnedFlowTabId`)** | **100% Autonomous** | Pins the active Flow `/project/*` tab in `chrome.storage.session`, ignores unpinned Flow tabs so multi-tab browsing cannot hijack jobs, and offers a 1-click **Pin Active Tab** switcher in the popup. |
+| **Offline Background Tab Auto-Launch** | **100% Autonomous** | When zero Flow tabs are open in an awake Chrome window, non-status intents call `chrome.tabs.create({ active: false })` to reopen `pinnedFlowProjectUrl` (or Flow home) without stealing window focus. |
+| **Unfocused ProseMirror `/image`, `/video`, `/animate` & Asset Attachment** | **100% Autonomous** | Dispatches `MAIN`-world ProseMirror transactions, virtualized grid sweeps, start-frame/ingredient attachment verification, and service-worker unthrottled timers in background tabs. |
+| **`1080p_upscaled` Export & SHA-256 Streaming** | **100% Autonomous** | Follows allowlisted Google media CDN redirects (`<= 50 MB`) and verifies end-to-end SHA-256 digests at `0` extra Flow credits. |
+| **Initial Google Sign-In & Session Re-Auth (`login_required`)** | **Human-Only Boundary** | FlowBeam never touches authentication origins, passwords, 2FA, or cookies; sign in manually once in your local Chrome profile. |
+| **Anti-Bot / CAPTCHA Verification (`captcha_paused`)** | **Human-Only Boundary** | Immediately halts queued spend when a visible challenge appears; never attempts automated solving or bypass. |
+| **Checkpoint Spend Approvals & Circuit Breaker Reset** | **Human-Controlled** | In `Checkpoint` mode (or after `2` consecutive `403` strikes -> `circuit_open`), human confirmation in the local popup is required before spending credits. |
+| **Scene Extension (`extendAssetId` / Flow Scene Builder)** | **Manual UI Boundary** | Multi-clip timeline extension inside Flow's Scene Builder remains manual in `v0.1.13`; chain shots deterministically using per-shot `0`-credit keyframes + `startFrameAssetId`. |
 
 ### Environment Variables & Relay Endpoints
 

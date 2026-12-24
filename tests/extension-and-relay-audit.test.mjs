@@ -170,6 +170,639 @@ describe('FlowBeam MV3 Extension, Cloudflare SQLite DO Relay & Cross-Doc Securit
       assert.equal(failoverPick.nextPinnedTabId, 303);
       assert.equal(failoverPick.tab?.id, 303);
     });
+
+    it('enforces v0.1.13 version sync across manifest, service worker, content script, popup, and CWS docs plus fail-closed asset attachment guards', () => {
+      const manifest = JSON.parse(
+        fs.readFileSync(path.join(REPO_ROOT, 'packages', 'extension', 'manifest.json'), 'utf8')
+      );
+      assert.equal(manifest.version, '0.1.13');
+
+      const swSrc = fs.readFileSync(
+        path.join(REPO_ROOT, 'packages', 'extension', 'service-worker.js'),
+        'utf8'
+      );
+      const contentSrc = fs.readFileSync(
+        path.join(REPO_ROOT, 'packages', 'extension', 'content-script.js'),
+        'utf8'
+      );
+      const popupSrc = fs.readFileSync(
+        path.join(REPO_ROOT, 'packages', 'extension', 'popup', 'popup.js'),
+        'utf8'
+      );
+      const cwsDoc = fs.readFileSync(path.join(REPO_ROOT, 'CHROMEWEBSTORE.md'), 'utf8');
+
+      assert.match(swSrc, /const SW_BUILD = '0\.1\.13';/);
+      assert.match(contentSrc, /const CONTENT_BUILD = '0\.1\.13';/);
+      assert.match(popupSrc, /const POPUP_BUILD = '0\.1\.13';/);
+      assert.equal(cwsDoc.includes('0.1.13'), true);
+
+      for (const token of [
+        'attachProjectAssetsToComposer',
+        'START_FRAME_NOT_FOUND',
+        'REFERENCE_ASSET_NOT_FOUND',
+        'ASSET_ATTACHMENT_FAILED',
+      ]) {
+        assert.equal(
+          contentSrc.includes(token),
+          true,
+          `Expected packages/extension/content-script.js to implement ${token}`
+        );
+      }
+    });
+
+    it('executes attachProjectAssetsToComposer in content-script.js: attaches via tile controls & composer picker, and fails closed when missing or unattached', async (t) => {
+      class MockElement {
+        constructor(tagName = 'div', attrs = {}) {
+          this.tagName = String(tagName).toUpperCase();
+          this.attributes = new Map();
+          this.children = [];
+          this.parentElement = null;
+          this.parentNode = null;
+          this._text = '';
+          this.disabled = false;
+          this.scrollTop = 0;
+          this.scrollHeight = 600;
+          this.clientHeight = 600;
+          this._listeners = new Map();
+          for (const [k, v] of Object.entries(attrs)) {
+            this.setAttribute(k, v);
+          }
+          const self = this;
+          this.classList = {
+            contains(cls) {
+              return (self.getAttribute('class') || '').split(/\s+/).filter(Boolean).includes(cls);
+            },
+            add(cls) {
+              const set = new Set((self.getAttribute('class') || '').split(/\s+/).filter(Boolean));
+              set.add(cls);
+              self.setAttribute('class', [...set].join(' '));
+            },
+          };
+        }
+
+        get id() {
+          return this.getAttribute('id') || '';
+        }
+
+        get src() {
+          return this.getAttribute('src') || '';
+        }
+
+        get currentSrc() {
+          return this.src;
+        }
+
+        get alt() {
+          return this.getAttribute('alt') || '';
+        }
+
+        get textContent() {
+          if (this.children.length === 0) return this._text;
+          return this._text + this.children.map((c) => c.textContent).join('');
+        }
+
+        set textContent(val) {
+          this.children = [];
+          this._text = String(val ?? '');
+        }
+
+        get innerText() {
+          return this.textContent;
+        }
+
+        get nextSibling() {
+          if (!this.parentElement) return null;
+          const idx = this.parentElement.children.indexOf(this);
+          return idx >= 0 && idx + 1 < this.parentElement.children.length
+            ? this.parentElement.children[idx + 1]
+            : null;
+        }
+
+        setAttribute(name, value) {
+          this.attributes.set(String(name).toLowerCase(), String(value));
+        }
+
+        getAttribute(name) {
+          const k = String(name).toLowerCase();
+          return this.attributes.has(k) ? this.attributes.get(k) : null;
+        }
+
+        hasAttribute(name) {
+          return this.attributes.has(String(name).toLowerCase());
+        }
+
+        appendChild(child) {
+          if (child.parentElement) {
+            child.remove();
+          }
+          child.parentElement = this;
+          child.parentNode = this;
+          this.children.push(child);
+          return child;
+        }
+
+        replaceChildren(...nodes) {
+          this.children = [];
+          this._text = '';
+          for (const n of nodes) {
+            this.appendChild(n);
+          }
+        }
+
+        remove() {
+          if (!this.parentElement) return;
+          const idx = this.parentElement.children.indexOf(this);
+          if (idx !== -1) this.parentElement.children.splice(idx, 1);
+          this.parentElement = null;
+          this.parentNode = null;
+        }
+
+        contains(other) {
+          let cur = other;
+          while (cur) {
+            if (cur === this) return true;
+            cur = cur.parentElement;
+          }
+          return false;
+        }
+
+        cloneNode(deep = false) {
+          const copy = new MockElement(this.tagName);
+          for (const [k, v] of this.attributes.entries()) copy.setAttribute(k, v);
+          copy._text = this._text;
+          if (deep) {
+            for (const c of this.children) copy.appendChild(c.cloneNode(true));
+          }
+          return copy;
+        }
+
+        getBoundingClientRect() {
+          return { left: 40, top: 40, right: 240, bottom: 200, width: 200, height: 160 };
+        }
+
+        scrollIntoView() {}
+        focus() {}
+        blur() {}
+
+        addEventListener(type, fn) {
+          const list = this._listeners.get(type) || [];
+          list.push(fn);
+          this._listeners.set(type, list);
+        }
+
+        dispatchEvent(ev) {
+          const list = this._listeners.get(ev?.type) || [];
+          for (const fn of list) fn.call(this, ev);
+          return true;
+        }
+
+        click() {
+          this.dispatchEvent({ type: 'click', target: this });
+        }
+
+        matches(selectorList) {
+          return matchesSelectorList(this, selectorList);
+        }
+
+        closest(selectorList) {
+          let cur = this;
+          while (cur && cur instanceof MockElement) {
+            if (cur.matches(selectorList)) return cur;
+            cur = cur.parentElement;
+          }
+          return null;
+        }
+
+        querySelectorAll(selectorList) {
+          const out = [];
+          const visit = (node) => {
+            for (const child of node.children) {
+              if (child instanceof MockElement) {
+                if (child.matches(selectorList)) out.push(child);
+                visit(child);
+              }
+            }
+          };
+          visit(this);
+          return out;
+        }
+
+        querySelector(selectorList) {
+          return this.querySelectorAll(selectorList)[0] || null;
+        }
+      }
+
+      function splitTopLevelCommas(sel) {
+        const parts = [];
+        let depth = 0;
+        let quote = '';
+        let cur = '';
+        for (const ch of String(sel || '')) {
+          if (quote) {
+            if (ch === quote) quote = '';
+            cur += ch;
+          } else if (ch === '"' || ch === "'") {
+            quote = ch;
+            cur += ch;
+          } else if (ch === '[') {
+            depth += 1;
+            cur += ch;
+          } else if (ch === ']') {
+            depth = Math.max(0, depth - 1);
+            cur += ch;
+          } else if (ch === ',' && depth === 0) {
+            if (cur.trim()) parts.push(cur.trim());
+            cur = '';
+          } else {
+            cur += ch;
+          }
+        }
+        if (cur.trim()) parts.push(cur.trim());
+        return parts;
+      }
+
+      function splitDescendantTokens(compound) {
+        const tokens = [];
+        let depth = 0;
+        let quote = '';
+        let cur = '';
+        for (const ch of compound) {
+          if (quote) {
+            if (ch === quote) quote = '';
+            cur += ch;
+          } else if (ch === '"' || ch === "'") {
+            quote = ch;
+            cur += ch;
+          } else if (ch === '[') {
+            depth += 1;
+            cur += ch;
+          } else if (ch === ']') {
+            depth = Math.max(0, depth - 1);
+            cur += ch;
+          } else if (/\s/.test(ch) && depth === 0) {
+            if (cur) {
+              tokens.push(cur);
+              cur = '';
+            }
+          } else {
+            cur += ch;
+          }
+        }
+        if (cur) tokens.push(cur);
+        return tokens;
+      }
+
+      function matchesSimpleSelector(el, token) {
+        let rest = token;
+        const attrBlocks = [];
+        rest = rest.replace(/\[([^\]]+)\]/g, (_, inner) => {
+          attrBlocks.push(inner.trim());
+          return '';
+        });
+
+        const idMatches = [...rest.matchAll(/#([A-Za-z0-9_-]+)/g)].map((m) => m[1]);
+        rest = rest.replace(/#[A-Za-z0-9_-]+/g, '');
+        const classMatches = [...rest.matchAll(/\.([A-Za-z0-9_-]+)/g)].map((m) => m[1]);
+        rest = rest.replace(/\.[A-Za-z0-9_-]+/g, '');
+        const tag = rest.trim();
+
+        if (tag && tag !== '*' && el.tagName !== tag.toUpperCase()) return false;
+        for (const id of idMatches) {
+          if (el.id !== id) return false;
+        }
+        for (const cls of classMatches) {
+          if (!el.classList.contains(cls)) return false;
+        }
+        for (const block of attrBlocks) {
+          const m = /^([A-Za-z0-9_:-]+)(?:\s*([*^$]?=)\s*(?:"([^"]*)"|'([^']*)'|([^\s"']+))(?:\s+([iI]))?)?$/.exec(
+            block
+          );
+          if (!m) return false;
+          const attrName = m[1].toLowerCase();
+          const op = m[2];
+          const rawVal = m[3] ?? m[4] ?? m[5] ?? '';
+          const ci = Boolean(m[6]);
+          if (!el.hasAttribute(attrName)) return false;
+          if (!op) continue;
+          let actual = el.getAttribute(attrName) ?? '';
+          let expected = rawVal;
+          if (ci) {
+            actual = actual.toLowerCase();
+            expected = expected.toLowerCase();
+          }
+          if (op === '=' && actual !== expected) return false;
+          if (op === '*=' && !actual.includes(expected)) return false;
+          if (op === '^=' && !actual.startsWith(expected)) return false;
+          if (op === '$=' && !actual.endsWith(expected)) return false;
+        }
+        return true;
+      }
+
+      function matchesCompoundSelector(el, compound) {
+        const chain = splitDescendantTokens(compound);
+        if (chain.length === 0) return false;
+        if (!matchesSimpleSelector(el, chain[chain.length - 1])) return false;
+        let cur = el.parentElement;
+        for (let i = chain.length - 2; i >= 0; i -= 1) {
+          while (cur && !matchesSimpleSelector(cur, chain[i])) {
+            cur = cur.parentElement;
+          }
+          if (!cur) return false;
+          cur = cur.parentElement;
+        }
+        return true;
+      }
+
+      function matchesSelectorList(el, selectorList) {
+        return splitTopLevelCommas(selectorList).some((part) => matchesCompoundSelector(el, part));
+      }
+
+      // Save and restore globals
+      const savedGlobals = {};
+      const globalKeys = [
+        '__FLOWBEAM_CONTENT_BUILD__',
+        '__FLOWBEAM_CONTENT_SCRIPT_LOADED__',
+        'Element',
+        'HTMLTextAreaElement',
+        'HTMLInputElement',
+        'HTMLAnchorElement',
+        'Event',
+        'InputEvent',
+        'KeyboardEvent',
+        'MouseEvent',
+        'PointerEvent',
+        'FocusEvent',
+        'document',
+        'location',
+        'chrome',
+        'requestAnimationFrame',
+        'getComputedStyle',
+      ];
+      for (const k of globalKeys) {
+        savedGlobals[k] = Object.getOwnPropertyDescriptor(globalThis, k);
+      }
+      t.after(() => {
+        for (const k of globalKeys) {
+          if (savedGlobals[k]) {
+            Object.defineProperty(globalThis, k, savedGlobals[k]);
+          } else {
+            delete globalThis[k];
+          }
+        }
+      });
+
+      class MockTextArea extends MockElement {}
+      class MockInput extends MockElement {}
+      class MockAnchor extends MockElement {}
+      class MockBasicEvent {
+        constructor(type, init = {}) {
+          this.type = type;
+          Object.assign(this, init);
+        }
+      }
+
+      const docRoot = new MockElement('html');
+      const body = docRoot.appendChild(new MockElement('body'));
+      const header = body.appendChild(
+        new MockElement('header', {
+          'data-flow-account-alias': 'FLOW-01',
+          'data-flow-plan-tier': 'ULTRA',
+          'data-flow-credits-remaining': '1500',
+          'data-flow-credits-allowance': '2500',
+        })
+      );
+      void header;
+
+      const main = body.appendChild(new MockElement('main'));
+      const scroller = main.appendChild(new MockElement('div', { class: 'page-container' }));
+      const composer = main.appendChild(
+        new MockElement('div', { 'data-flow-composer': 'true', 'data-flow-credit-quote': '10' })
+      );
+      const chip = composer.appendChild(new MockElement('div', { class: 'direct-command-chip' }));
+      chip.textContent = '/animate';
+      const chipRemove = chip.appendChild(
+        new MockElement('button', { 'aria-label': 'Remove command' })
+      );
+      chipRemove.textContent = 'close';
+
+      const pmEditor = composer.appendChild(
+        new MockElement('div', {
+          class: 'ProseMirror',
+          contenteditable: 'true',
+          role: 'textbox',
+          'data-placeholder': 'Type / for direct prompting',
+        })
+      );
+      pmEditor.appendChild(new MockElement('p'));
+      const attachmentStrip = composer.appendChild(new MockElement('div', { class: 'attachments' }));
+
+      let registeredListener = null;
+      const EXT_ID = 'abcdefghijklmnopabcdefghijklmnop';
+
+      delete globalThis.__FLOWBEAM_CONTENT_BUILD__;
+      globalThis.Element = MockElement;
+      globalThis.HTMLTextAreaElement = MockTextArea;
+      globalThis.HTMLInputElement = MockInput;
+      globalThis.HTMLAnchorElement = MockAnchor;
+      globalThis.Event = MockBasicEvent;
+      globalThis.InputEvent = MockBasicEvent;
+      globalThis.KeyboardEvent = MockBasicEvent;
+      globalThis.MouseEvent = MockBasicEvent;
+      globalThis.PointerEvent = MockBasicEvent;
+      globalThis.FocusEvent = MockBasicEvent;
+      globalThis.location = {
+        origin: 'https://flow.google.com',
+        pathname: '/fx/tools/flow/project/static-first-demo',
+        href: 'https://flow.google.com/fx/tools/flow/project/static-first-demo',
+      };
+      globalThis.requestAnimationFrame = (cb) => setTimeout(cb, 0);
+      globalThis.getComputedStyle = () => ({
+        display: 'block',
+        visibility: 'visible',
+        opacity: '1',
+        overflowY: 'auto',
+      });
+      globalThis.document = {
+        body,
+        documentElement: docRoot,
+        activeElement: pmEditor,
+        visibilityState: 'visible',
+        hasFocus: () => true,
+        createElement: (tag) => new MockElement(tag),
+        createTextNode: (txt) => {
+          const n = new MockElement('#text');
+          n.textContent = txt;
+          return n;
+        },
+        querySelectorAll: (sel) => docRoot.querySelectorAll(sel),
+        querySelector: (sel) => docRoot.querySelector(sel),
+      };
+      globalThis.chrome = {
+        runtime: {
+          id: EXT_ID,
+          sendMessage: (_msg, cb) => {
+            if (typeof cb === 'function') cb({ ok: false, reason: 'mock_fallback' });
+            return Promise.resolve({ ok: true });
+          },
+          onMessage: {
+            addListener(fn) {
+              registeredListener = fn;
+            },
+          },
+        },
+      };
+
+      await import(`../packages/extension/content-script.js?test=${Date.now()}`);
+      assert.equal(typeof registeredListener, 'function');
+
+      const sendIntentToContent = (intent) =>
+        new Promise((resolve) => {
+          registeredListener(
+            { target: 'FLOWBEAM_CONTENT', intent },
+            { id: EXT_ID },
+            (resp) => resolve(resp)
+          );
+        });
+
+      // 1. Fail-closed START_FRAME_NOT_FOUND when startFrameAssetId is missing from project grid
+      const missingStartRes = await sendIntentToContent({
+        action: 'flow_quote',
+        mediaType: 'video',
+        prompt: 'Push in on espresso cup',
+        model: 'Veo 3.1 - Lite',
+        maxCredits: 20,
+        startFrameAssetId: 'fbm_image_missing99',
+      });
+      assert.equal(missingStartRes.ok, false);
+      assert.equal(missingStartRes.code, 'START_FRAME_NOT_FOUND');
+
+      // Mount a start-frame tile WITH an "Animate" tile button, plus an inert tile WITHOUT attach controls
+      const startTile = scroller.appendChild(
+        new MockElement('flow-grid-tile-container', { 'data-asset-id': 'fbm_image_start01' })
+      );
+      startTile.appendChild(
+        new MockElement('img', {
+          src: 'https://lh3.googleusercontent.com/flow-assets/11111111-2222-3333-4444-555555555555',
+          alt: 'Shot 1 static keyframe',
+        })
+      );
+      const animateBtn = startTile.appendChild(
+        new MockElement('button', { 'aria-label': 'Animate' })
+      );
+      animateBtn.addEventListener('click', () => {
+        const attached = attachmentStrip.appendChild(
+          new MockElement('div', {
+            class: 'attachment-chip',
+            'data-flow-attached-asset': 'fbm_image_start01',
+          })
+        );
+        attached.appendChild(
+          new MockElement('img', {
+            src: 'https://lh3.googleusercontent.com/flow-assets/11111111-2222-3333-4444-555555555555',
+          })
+        );
+        const rm = attached.appendChild(
+          new MockElement('button', { 'aria-label': 'Remove start frame' })
+        );
+        rm.addEventListener('click', () => attached.remove());
+      });
+
+      // 2. Fail-closed REFERENCE_ASSET_NOT_FOUND when startFrame exists but referenceAssetIds entry is missing
+      const missingRefRes = await sendIntentToContent({
+        action: 'flow_quote',
+        mediaType: 'video',
+        prompt: 'Push in on espresso cup',
+        model: 'Veo 3.1 - Lite',
+        maxCredits: 20,
+        startFrameAssetId: 'fbm_image_start01',
+        referenceAssetIds: ['fbm_image_nonexistent'],
+      });
+      assert.equal(missingRefRes.ok, false);
+      assert.equal(missingRefRes.code, 'REFERENCE_ASSET_NOT_FOUND');
+
+      // 3. Fail-closed ASSET_ATTACHMENT_FAILED when tile exists on grid but UI fails to mount composer chip
+      const inertTile = scroller.appendChild(
+        new MockElement('flow-grid-tile-container', { 'data-asset-id': 'fbm_image_inert02' })
+      );
+      inertTile.appendChild(
+        new MockElement('img', { src: 'https://lh3.googleusercontent.com/flow-assets/inert.png' })
+      );
+      const unattachedRes = await sendIntentToContent({
+        action: 'flow_quote',
+        mediaType: 'video',
+        prompt: 'Push in on espresso cup',
+        model: 'Veo 3.1 - Lite',
+        maxCredits: 20,
+        startFrameAssetId: 'fbm_image_inert02',
+      });
+      assert.equal(unattachedRes.ok, false);
+      assert.equal(unattachedRes.code, 'ASSET_ATTACHMENT_FAILED');
+
+      // 4. Composer "+" picker attachment for referenceAssetIds + tile button attachment for startFrameAssetId
+      const refTile = scroller.appendChild(
+        new MockElement('flow-grid-tile-container', { 'data-asset-id': 'fbm_image_refchar01' })
+      );
+      refTile.appendChild(
+        new MockElement('img', {
+          src: 'https://lh3.googleusercontent.com/flow-assets/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+          alt: 'Lead barista portrait anchor',
+        })
+      );
+
+      const addIngredientBtn = composer.appendChild(
+        new MockElement('button', { 'aria-label': 'Add ingredient' })
+      );
+      addIngredientBtn.textContent = '+';
+      addIngredientBtn.addEventListener('click', () => {
+        const overlay = body.appendChild(new MockElement('div', { class: 'cdk-overlay-pane' }));
+        const opt = overlay.appendChild(
+          new MockElement('button', {
+            role: 'option',
+            'data-asset-id': 'fbm_image_refchar01',
+          })
+        );
+        opt.appendChild(
+          new MockElement('img', {
+            src: 'https://lh3.googleusercontent.com/flow-assets/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+          })
+        );
+        opt.addEventListener('click', () => {
+          const refChip = attachmentStrip.appendChild(
+            new MockElement('div', {
+              class: 'ingredient-chip',
+              'data-reference-asset-id': 'fbm_image_refchar01',
+            })
+          );
+          const rm = refChip.appendChild(
+            new MockElement('button', { 'aria-label': 'Remove ingredient' })
+          );
+          rm.addEventListener('click', () => refChip.remove());
+          overlay.remove();
+        });
+      });
+
+      const okQuoteRes = await sendIntentToContent({
+        action: 'flow_quote',
+        mediaType: 'video',
+        prompt: 'Slow dolly shot as barista pours crema',
+        model: 'Veo 3.1 - Lite',
+        maxCredits: 20,
+        startFrameAssetId: 'fbm_image_start01',
+        referenceAssetIds: ['fbm_image_refchar01'],
+      });
+      assert.equal(okQuoteRes.ok, true, `Expected quote ok, got: ${JSON.stringify(okQuoteRes)}`);
+      assert.equal(okQuoteRes.quotedCredits, 10);
+      assert.equal(attachmentStrip.children.length, 2);
+      assert.equal(
+        attachmentStrip.children[0].getAttribute('data-flow-attached-asset'),
+        'fbm_image_start01'
+      );
+      assert.equal(
+        attachmentStrip.children[1].getAttribute('data-reference-asset-id'),
+        'fbm_image_refchar01'
+      );
+      assert.match(pmEditor.textContent, /Slow dolly shot as barista pours crema/);
+    });
   });
 
   describe('Cloudflare Worker & SQLite Durable Object Relay Audit', () => {

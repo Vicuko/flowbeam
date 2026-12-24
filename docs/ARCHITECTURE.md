@@ -69,8 +69,8 @@ FlowBeam bridges remote or local Model Context Protocol (MCP) clients to an auth
 Every incoming intent payload must be a plain JSON object whose `action` is one of five allowlisted strings:
 
 1. `flow_status`: `{ action: "flow_status" }`
-2. `flow_quote`: `{ action: "flow_quote", mediaType: "image" | "video", prompt: string (1..4000), model: string (2..64), maxCredits: int (0..500), aspectRatio?: "9:16" | "16:9" | "1:1" | "4:5", durationSec?: int (3..15), startFrameAssetId?: string }`
-3. `flow_generate`: identical schema to `flow_quote`; executes generation after budget, Checkpoint, burst, and CSPRNG jitter checks.
+2. `flow_quote`: `{ action: "flow_quote", mediaType: "image" | "video", prompt: string (1..4000), model: string (2..64), maxCredits: int (0..500), aspectRatio?: "9:16" | "16:9" | "1:1" | "4:5", durationSec?: int (3..15), startFrameAssetId?: /^[A-Za-z0-9_-]{3,80}$/, referenceAssetIds?: string[1..3] (/^[A-Za-z0-9_-]{3,80}$/) }`
+3. `flow_generate`: identical schema to `flow_quote`; executes generation after fail-closed project asset attachment, budget, Checkpoint, burst, and CSPRNG jitter checks.
 4. `flow_list_assets`: `{ action: "flow_list_assets", limit: int (1..100, default 20) }`
 5. `flow_download_asset`: `{ action: "flow_download_asset", assetId: /^[A-Za-z0-9_-]{3,80}$/, exportTier: "270p_gif" | "720p_original" | "1080p_upscaled" | "4k_upscaled_paid", allowPaid4k: boolean }`
 
@@ -203,3 +203,21 @@ Automated bursts against consumer web sessions risk HTTP `403` throttling or CAP
 
 1. **Extension Privilege Separation:** `service-worker.js` exports `isTrustedExtensionSender(sender, expectedRole)` enforcing strict sender context before processing messages: `'popup'` actions require `sender.id === chrome.runtime.id`, `!sender.tab`, and `sender.url` under `chrome.runtime.getURL('popup/')`; `'flow_content'` telemetry requires `sender.id === chrome.runtime.id` and `sender.tab.url` under `https://flow.google.com/`. Unauthorized senders receive `FORBIDDEN_SENDER`. `content-script.js` accepts incoming messages only when `sender.id === chrome.runtime.id && !sender.tab`.
 2. **Scalable Security Gate (`scripts/security-check.mjs`):** Audits source hygiene, MV3 permissions/CSP, secrets, workstation paths, and Git history using a `32 MB` `maxBuffer` on `git log` so repositories exceeding `1,000+` commits scan cleanly without hitting Node's default `1 MB` `ENOBUFS` overflow.
+
+---
+
+## 7. Background-Tab Autonomy, Sticky Project Pinning & Fail-Closed Asset Attachment (`v0.1.12`–`v0.1.13`)
+
+### 7.1 Sticky `/project/*` Tab Pinning & Offline Auto-Open (`service-worker.js`)
+- **Sticky Selection (`selectStickyFlowTab`):** `chrome.storage.session` persists `pinnedFlowTabId` and `pinnedFlowProjectUrl`. Once a `/project/*` canvas tab is pinned, opening or focusing additional Flow tabs will neither override telemetry nor steal in-flight generation jobs. If a home route was initially pinned and a `/project/*` tab becomes available, the pin upgrades automatically; if the pinned tab closes (`chrome.tabs.onRemoved`), selection fails over to the next open `/project/*` tab. Users can switch the target tab manually via **Pin Active Tab** (`PIN_ACTIVE_FLOW_TAB`) in the popup.
+- **Background Auto-Launch (`autoCreateBackgroundTab`):** When zero `https://flow.google.com/*` tabs are open in an awake Chrome profile, non-status intents (`flow_quote`, `flow_generate`, `flow_list_assets`, `flow_download_asset`) invoke `chrome.tabs.create({ url: pinnedFlowProjectUrl || "https://flow.google.com/fx/tools/flow", active: false })`, wait for tab load completion without stealing window focus, and inject/connect `content-script.js`.
+
+### 7.2 Fail-Closed `startFrameAssetId` & `referenceAssetIds` Composer Attachment (`content-script.js`)
+- **Static-First Pipeline:** Supports the **Style Bible -> Character & Set Static Anchors (`Nano Banana 2.1`, `0` cr) -> Per-Shot Static Keyframes (`0` cr + `referenceAssetIds`) -> Video (`Veo 3.1` + `startFrameAssetId` / `referenceAssetIds`)** workflow, capping `referenceAssetIds` at `MAX_REFERENCE_ASSETS = 3` (`--ref <id>` in CLI).
+- **Virtualized Canvas Lookup & DOM Attachment (`attachProjectAssetsToComposer`):** Before populating prompt text, `populateComposerFields()` clears residual unsubmitted media chips (`clearComposerMediaAttachments()`), sweeps Flow's virtualized scroll container (`locateProjectCardOnGrid`) to mount each requested `assetId` card, attaches it via tile hover/overflow controls (`Animate` / `Use as start frame` / `Add to prompt` / `Reference`), composer slot/picker (`Start frame` / `Add frame` / `Ingredients` / `+` — explicitly skipping native OS `<input type="file">` controls), or `DragEvent` dropzone fallback, and verifies that an attachment chip/thumbnail mounted inside `findComposerContainer()`.
+- **Fail-Closed Credit Protection:** If a requested tile is absent from the project canvas, `handleFlowQuote` / `handleFlowGenerate` aborts immediately with `START_FRAME_NOT_FOUND` or `REFERENCE_ASSET_NOT_FOUND`; if the tile is present but composer attachment cannot be verified, it aborts with `ASSET_ATTACHMENT_FAILED`. Prompt insertion via `FLOW_PROSEMIRROR_OP` (`set_prompt`) preserves all leading non-text inline command and attachment chips.
+
+### 7.3 Capability & Human-Boundary Matrix
+- **100% Autonomous in Background Tabs:** Sticky `/project/*` tab pinning, unfocused background tab auto-creation (when Chrome is open and signed in), ProseMirror `/image` / `/video` / `/animate` mode switching, virtualized grid asset lookup, `startFrameAssetId` + `referenceAssetIds` (`1..3`) attachment, live credit quoting, `Full-Auto` budgeted generation, and `1080p_upscaled` SHA-256 export streaming.
+- **Intentional Human-Only / UI Boundaries:** Initial Google sign-in and expired session re-authentication (`login_required`), visible anti-bot / reCAPTCHA challenge completion (`captcha_paused`), `Checkpoint` spend approvals, `2`-strike `403` circuit-breaker review/reset (`circuit_open`), waking a powered-off host machine with zero Chrome process running, and interactive multi-clip timeline extension (`extendAssetId` / Scene Builder).
+

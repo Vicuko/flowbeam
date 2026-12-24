@@ -10,6 +10,7 @@ import {
   MAX_BURST_10M,
   MAX_CONSECUTIVE_403_STRIKES,
   MAX_PROMPT_LENGTH,
+  MAX_REFERENCE_ASSETS,
   PROTOCOL_VERSION,
   computeHumanJitterMs,
   generateSecureToken,
@@ -18,6 +19,10 @@ import {
   validateAgentIntent,
   verifySecretConstantTime,
 } from '../src/protocol.mjs';
+import {
+  MAX_REFERENCE_ASSETS as EXT_MAX_REFERENCE_ASSETS,
+  validateAgentIntent as validateExtensionIntent,
+} from '../packages/extension/protocol.js';
 
 describe('FlowBeam Shared Zero-Trust Protocol (src/protocol.mjs)', () => {
   describe('generateSecureToken', () => {
@@ -444,6 +449,112 @@ describe('FlowBeam Shared Zero-Trust Protocol (src/protocol.mjs)', () => {
         }).ok,
         false
       );
+    });
+
+    it('validates referenceAssetIds (1..3 cap, trimming, and traversal/injection rejection) identically in root and extension protocols', () => {
+      assert.equal(MAX_REFERENCE_ASSETS, 3);
+      assert.equal(EXT_MAX_REFERENCE_ASSETS, 3);
+
+      for (const validator of [validateAgentIntent, validateExtensionIntent]) {
+        // Accepts 1 to 3 trimmed alphanumeric reference asset IDs alongside startFrameAssetId
+        const validThree = validator({
+          action: 'flow_generate',
+          mediaType: 'image',
+          prompt: 'Wide shot of barista at espresso counter matching anchors',
+          maxCredits: 0,
+          aspectRatio: '9:16',
+          referenceAssetIds: ['  fbm_image_char01  ', 'fbm_image_set02', 'anchor-prop_03'],
+        });
+        assert.deepEqual(validThree, {
+          ok: true,
+          intent: {
+            action: 'flow_generate',
+            mediaType: 'image',
+            prompt: 'Wide shot of barista at espresso counter matching anchors',
+            model: 'Nano Banana 2.1',
+            maxCredits: 0,
+            aspectRatio: '9:16',
+            referenceAssetIds: ['fbm_image_char01', 'fbm_image_set02', 'anchor-prop_03'],
+          },
+        });
+
+        const validVideoCombo = validator({
+          action: 'flow_quote',
+          mediaType: 'video',
+          prompt: 'Subtle camera push-in with rising steam',
+          model: 'Veo 3.1 - Lite',
+          maxCredits: 20,
+          startFrameAssetId: 'fbm_image_shot01_kf',
+          referenceAssetIds: ['fbm_image_char01'],
+        });
+        assert.equal(validVideoCombo.ok, true);
+        assert.equal(validVideoCombo.intent.startFrameAssetId, 'fbm_image_shot01_kf');
+        assert.deepEqual(validVideoCombo.intent.referenceAssetIds, ['fbm_image_char01']);
+
+        // Rejects > 3 reference assets (Google Flow <= 3 Ingredients cap)
+        const fourRefs = validator({
+          action: 'flow_generate',
+          mediaType: 'image',
+          prompt: 'Too many ingredients',
+          maxCredits: 0,
+          referenceAssetIds: ['ref_001', 'ref_002', 'ref_003', 'ref_004'],
+        });
+        assert.equal(fourRefs.ok, false);
+        assert.match(fourRefs.error, /1 to 3/);
+
+        // Rejects empty array and non-array payloads
+        assert.equal(
+          validator({
+            action: 'flow_quote',
+            mediaType: 'image',
+            prompt: 'Empty array',
+            maxCredits: 0,
+            referenceAssetIds: [],
+          }).ok,
+          false
+        );
+        assert.equal(
+          validator({
+            action: 'flow_quote',
+            mediaType: 'image',
+            prompt: 'String instead of array',
+            maxCredits: 0,
+            referenceAssetIds: 'ref_001',
+          }).ok,
+          false
+        );
+        assert.equal(
+          validator({
+            action: 'flow_quote',
+            mediaType: 'image',
+            prompt: 'Non-string item',
+            maxCredits: 0,
+            referenceAssetIds: [12345],
+          }).ok,
+          false
+        );
+
+        // Rejects path traversal, URLs, HTML/script injection, too-short, and >80-char IDs
+        const badEntries = [
+          '../etc/passwd',
+          'ref/../../secret',
+          'https://flow.google.com/project/1',
+          'bad<script>id',
+          'id with spaces',
+          'ab',
+          'a'.repeat(81),
+        ];
+        for (const badId of badEntries) {
+          const res = validator({
+            action: 'flow_generate',
+            mediaType: 'video',
+            prompt: 'Injection attempt',
+            maxCredits: 20,
+            referenceAssetIds: ['valid_ref_01', badId],
+          });
+          assert.equal(res.ok, false, `Expected referenceAssetIds entry "${badId}" to be rejected`);
+        }
+      }
     });
   });
 

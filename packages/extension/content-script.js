@@ -10,7 +10,7 @@
  */
 
 (() => {
-  const CONTENT_BUILD = '0.1.12';
+  const CONTENT_BUILD = '0.1.13';
   if (globalThis.__FLOWBEAM_CONTENT_BUILD__ === CONTENT_BUILD) {
     return;
   }
@@ -1507,14 +1507,772 @@
     return hasActiveDirectCommandChip(command);
   }
 
+  function findComposerContainer() {
+    const explicit = Array.from(
+      document.querySelectorAll('[data-flow-composer], flow-prompt-box, flow-composer')
+    ).find((el) => !el.closest?.('flow-agent-panel'));
+    if (explicit) {
+      return explicit;
+    }
+
+    const input = findComposerInput();
+    if (!input) {
+      return null;
+    }
+
+    let current = input.parentElement || input;
+    let best = current;
+    while (current && current !== document.body && current !== document.documentElement) {
+      const tag = current.tagName?.toLowerCase() || '';
+      if (
+        tag === 'main' ||
+        tag === 'cdk-virtual-scroll-viewport' ||
+        current.classList?.contains('page-container') ||
+        current.querySelector?.(
+          'flow-grid-tile-container, [data-testid*="asset-card" i], article[data-id], main figure'
+        )
+      ) {
+        break;
+      }
+      best = current;
+      current = current.parentElement;
+    }
+    return best;
+  }
+
+  function isRemovableAttachmentButtonLabel(rawLabel) {
+    const label = String(rawLabel || '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .toLowerCase();
+    if (!label) return false;
+    if (
+      label.includes('remove command') ||
+      label.includes('quitar comando') ||
+      label.includes('eliminar comando') ||
+      label.includes('clear prompt') ||
+      label.includes('borrar petici')
+    ) {
+      return false;
+    }
+    return /\b(?:remove|clear|delete|detach|quitar|eliminar|borrar)\s+(?:start\s+frame|first\s+frame|opening\s+frame|frame|ingredient|reference|image|media|attachment|asset|fotograma|ingrediente|referencia|imagen|adjunto)\b/i.test(
+      label
+    );
+  }
+
+  function readComposerAttachmentSnapshot(composerRoot) {
+    const tokens = new Set();
+    if (!composerRoot || typeof composerRoot.querySelectorAll !== 'function') {
+      return {
+        count: 0,
+        tokens,
+        matchesAsset: () => false,
+      };
+    }
+
+    const candidates = [];
+    const registerCandidate = (node) => {
+      if (!node || !(node instanceof Element)) return;
+      if (node.closest?.('.direct-command-chip, flow-grid-tile-container')) return;
+      if (!candidates.includes(node)) {
+        candidates.push(node);
+      }
+    };
+
+    const attrNodes = composerRoot.querySelectorAll(
+      '[data-flow-attached-asset], [data-attached-asset-id], [data-start-frame-id], [data-reference-asset-id], [data-asset-id], [data-flow-asset-id], [data-media-id], [data-flowbeam-asset-id]'
+    );
+    for (const node of attrNodes) {
+      if (node.closest?.('.direct-command-chip, flow-grid-tile-container')) continue;
+      const vals = [
+        node.getAttribute('data-flow-attached-asset'),
+        node.getAttribute('data-attached-asset-id'),
+        node.getAttribute('data-start-frame-id'),
+        node.getAttribute('data-reference-asset-id'),
+        node.getAttribute('data-asset-id'),
+        node.getAttribute('data-flow-asset-id'),
+        node.getAttribute('data-media-id'),
+        node.getAttribute('data-flowbeam-asset-id'),
+      ].filter(Boolean);
+      for (const val of vals) {
+        const cleaned = String(val).trim();
+        if (cleaned) {
+          tokens.add(cleaned);
+          tokens.add(cleaned.replace(/[^A-Za-z0-9_-]/g, ''));
+        }
+      }
+      registerCandidate(node);
+    }
+
+    const chipNodes = composerRoot.querySelectorAll(
+      '.attachment-chip, .ingredient-chip, .reference-chip, .frame-chip, .media-chip, .prompt-attachment, .start-frame-preview, .frame-slot-filled, [data-testid*="attachment" i], [data-testid*="ingredient-chip" i], [data-testid*="frame-preview" i], [data-testid*="reference-chip" i]'
+    );
+    for (const chip of chipNodes) {
+      registerCandidate(chip);
+    }
+
+    const imgs = composerRoot.querySelectorAll('img');
+    for (const img of imgs) {
+      if (img.closest?.('.direct-command-chip, flow-grid-tile-container')) continue;
+      const rawSrc = (img.currentSrc || img.src || img.getAttribute('src') || '').trim();
+      if (!rawSrc || rawSrc === 'data:,') continue;
+      const norm = normalizeMediaSeedUrl(rawSrc);
+      if (norm) tokens.add(norm);
+      const uuid = rawSrc.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i)?.[0];
+      if (uuid) tokens.add(uuid.toLowerCase());
+      registerCandidate(img);
+    }
+
+    const styledSlots = composerRoot.querySelectorAll('[style*="background-image" i]');
+    for (const slot of styledSlots) {
+      if (slot.closest?.('.direct-command-chip, flow-grid-tile-container')) continue;
+      const styleVal = slot.getAttribute('style') || '';
+      const urlMatch = /url\(["']?([^"')]+)["']?\)/i.exec(styleVal);
+      if (urlMatch?.[1]) {
+        const norm = normalizeMediaSeedUrl(urlMatch[1]);
+        if (norm) tokens.add(norm);
+        const uuid = urlMatch[1].match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i)?.[0];
+        if (uuid) tokens.add(uuid.toLowerCase());
+        registerCandidate(slot);
+      }
+    }
+
+    const buttons = composerRoot.querySelectorAll('button, [data-flow-remove-attachment]');
+    for (const btn of buttons) {
+      if (btn.closest?.('.direct-command-chip, flow-grid-tile-container')) continue;
+      const lbl = btn.getAttribute('aria-label') || btn.getAttribute('title') || btn.textContent || '';
+      if (btn.hasAttribute('data-flow-remove-attachment') || isRemovableAttachmentButtonLabel(lbl)) {
+        registerCandidate(btn);
+      }
+    }
+
+    const topLevelAttachments = candidates.filter(
+      (el) => !candidates.some((other) => other !== el && typeof other.contains === 'function' && other.contains(el))
+    );
+
+    return {
+      count: topLevelAttachments.length,
+      tokens,
+      matchesAsset(meta) {
+        if (!meta) return false;
+        const keys = [
+          meta.assetId,
+          meta.mediaId,
+          meta.uuidFromSrc ? meta.uuidFromSrc.toLowerCase() : '',
+          meta.canonicalSrc,
+        ].filter(Boolean);
+        return keys.some((k) => tokens.has(k));
+      },
+    };
+  }
+
+  async function clearComposerMediaAttachments() {
+    const composerRoot = findComposerContainer();
+    if (!composerRoot) return;
+
+    for (let round = 0; round < 5; round += 1) {
+      const root = findComposerContainer();
+      if (!root) return;
+      const buttons = Array.from(
+        root.querySelectorAll(
+          'button, [data-flow-remove-attachment], .attachment-chip [role="button"], .ingredient-chip [role="button"], .reference-chip [role="button"], .frame-chip [role="button"]'
+        )
+      ).filter((btn) => {
+        if (btn.closest?.('.direct-command-chip, flow-grid-tile-container')) return false;
+        if (btn.hasAttribute('data-flow-remove-attachment')) return true;
+        const lbl = btn.getAttribute('aria-label') || btn.getAttribute('title') || btn.textContent || '';
+        if (isRemovableAttachmentButtonLabel(lbl)) return true;
+        if (
+          btn.closest?.(
+            '.attachment-chip, .ingredient-chip, .reference-chip, .frame-chip, .prompt-attachment, .start-frame-preview'
+          )
+        ) {
+          const iconTxt = (btn.querySelector?.('mat-icon')?.textContent || btn.textContent || '')
+            .trim()
+            .toLowerCase();
+          return iconTxt === 'close' || iconTxt === 'cancel' || iconTxt === 'clear' || iconTxt === '×' || iconTxt === 'x';
+        }
+        return false;
+      });
+      if (buttons.length === 0) return;
+      clickAngularControl(buttons[0]);
+      await sleepMs(120);
+      await nextAnimationFrame();
+    }
+  }
+
+  async function locateProjectCardOnGrid(assetId) {
+    await scrapeVisibleAssetCardsOnce(100);
+    await nextAnimationFrame();
+    let card = findMountedCardByAssetId(assetId);
+    if (card) {
+      return card;
+    }
+
+    const scrollers = getFlowGridScrollContainers();
+    for (const sc of scrollers) {
+      const globalAssigned = new Set();
+      const maxScroll = Math.max(0, sc.scrollHeight - (sc.clientHeight || 600));
+      const step = Math.max(320, Math.floor((sc.clientHeight || 600) * 0.65));
+      const positions = [];
+      for (let pos = 0; pos < maxScroll; pos += step) {
+        positions.push(pos);
+      }
+      positions.push(maxScroll);
+
+      for (const pos of positions) {
+        sc.scrollTop = pos;
+        sc.dispatchEvent(new Event('scroll', { bubbles: true }));
+        await sleepMs(100);
+        await nextAnimationFrame();
+        await scrapeVisibleAssetCardsOnce(100, globalAssigned);
+        card = findMountedCardByAssetId(assetId);
+        if (card) {
+          return card;
+        }
+      }
+    }
+
+    return null;
+  }
+
+  function extractMountedCardMeta(card, assetId) {
+    const isDirectImg = card.tagName?.toLowerCase() === 'img';
+    const imgEl = isDirectImg ? card : card.querySelector?.('img');
+    const imgSrc = imgEl?.currentSrc || imgEl?.src || imgEl?.getAttribute?.('src') || '';
+    const videoSrc = readDirectVideoUrl(card);
+    const src = imgSrc || videoSrc;
+    const canonicalSrc = normalizeMediaSeedUrl(src);
+    const uuidFromSrc =
+      src.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i)?.[0] || '';
+    const mediaId = (
+      card.getAttribute('data-media-id') ||
+      card.querySelector?.('[data-media-id]')?.getAttribute('data-media-id') ||
+      card.getAttribute('data-asset-id') ||
+      card.getAttribute('data-flow-asset-id') ||
+      ''
+    ).trim();
+    const title = (
+      card.getAttribute('data-prompt') ||
+      card.getAttribute('aria-label') ||
+      card.querySelector?.('figcaption, [data-testid*="prompt" i]')?.textContent ||
+      imgEl?.alt ||
+      ''
+    )
+      .replace(/\s+/g, ' ')
+      .trim();
+
+    return {
+      assetId,
+      mediaId,
+      src,
+      imgSrc,
+      canonicalSrc,
+      uuidFromSrc,
+      title,
+    };
+  }
+
+  async function revealTileHoverControls(card) {
+    if (!card) return;
+    if (typeof card.scrollIntoView === 'function') {
+      try {
+        card.scrollIntoView({ block: 'center', inline: 'nearest' });
+      } catch {
+        card.scrollIntoView();
+      }
+    }
+    const innerTarget =
+      card.querySelector?.('flow-image-tile, flow-video-tile, figure, img, video') || card;
+    const rect =
+      typeof innerTarget.getBoundingClientRect === 'function'
+        ? innerTarget.getBoundingClientRect()
+        : { left: 160, top: 160, width: 200, height: 200 };
+    const evOpts = {
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+      clientX: rect.left + (rect.width || 120) / 2,
+      clientY: rect.top + (rect.height || 120) / 2,
+    };
+    for (const target of [card, innerTarget]) {
+      if (typeof PointerEvent === 'function') {
+        target.dispatchEvent(new PointerEvent('pointerenter', { ...evOpts, pointerId: 1, isPrimary: true }));
+        target.dispatchEvent(new PointerEvent('pointerover', { ...evOpts, pointerId: 1, isPrimary: true }));
+        target.dispatchEvent(new PointerEvent('pointermove', { ...evOpts, pointerId: 1, isPrimary: true }));
+      }
+      if (typeof MouseEvent === 'function') {
+        target.dispatchEvent(new MouseEvent('mouseenter', evOpts));
+        target.dispatchEvent(new MouseEvent('mouseover', evOpts));
+        target.dispatchEvent(new MouseEvent('mousemove', evOpts));
+      }
+      if (typeof FocusEvent === 'function') {
+        target.dispatchEvent(new FocusEvent('focusin', { bubbles: true, composed: true }));
+      }
+    }
+    await sleepMs(140);
+    await nextAnimationFrame();
+  }
+
+  function readControlActionText(el) {
+    if (!el) return '';
+    return [
+      el.getAttribute?.('data-flow-action'),
+      el.getAttribute?.('aria-label'),
+      el.getAttribute?.('mattooltip'),
+      el.getAttribute?.('data-tooltip'),
+      el.getAttribute?.('title'),
+      el.textContent,
+    ]
+      .filter(Boolean)
+      .join(' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  function isFileUploadControl(el) {
+    if (!el) return false;
+    if (el.matches?.('input[type="file"]') || el.querySelector?.('input[type="file"]')) {
+      return true;
+    }
+    const label = readControlActionText(el).toLowerCase();
+    return /\b(?:upload\s+from|from\s+(?:computer|device)|choose\s+file|subir\s+(?:desde|archivo)|desde\s+tu\s+(?:ordenador|dispositivo))\b/i.test(
+      label
+    );
+  }
+
+  function isExcludedTileUtilityControl(el) {
+    const label = readControlActionText(el).toLowerCase();
+    if (!label) return false;
+    return /\b(?:delete|remove|trash|download|export|share|favorite|favourite|like|dislike|report|upscale|fullscreen|expand|eliminar|borrar|quitar|descargar|compartir|denunciar|ampliar)\b/i.test(
+      label
+    );
+  }
+
+  function pickBestTileAttachControl(controls, role, intent) {
+    const usable = controls.filter(
+      (el) =>
+        el &&
+        !el.disabled &&
+        el.getAttribute?.('aria-disabled') !== 'true' &&
+        !isFileUploadControl(el) &&
+        !isExcludedTileUtilityControl(el)
+    );
+
+    const patterns =
+      role === 'start_frame'
+        ? [
+            /\b(?:start-frame|use\s+as\s+(?:start|first)\s+frame|set\s+as\s+(?:start|first)\s+frame|usar\s+como\s+fotograma\s+inicial|fotograma\s+inicial|primer\s+fotograma|start\s+frame|first\s+frame|add\s+as\s+frame|a[ñn]adir\s+como\s+fotograma)\b/i,
+            ...(intent.mediaType === 'video'
+              ? [/\b(?:animate|animar|create\s+video\s+from\s+image|crear\s+v[ií]deo)\b/i]
+              : []),
+            /\b(?:add-to-prompt|add\s+to\s+prompt|a[ñn]adir\s+a\s+(?:la\s+)?petici[oó]n|agregar\s+al?\s+prompt|use\s+in\s+prompt)\b/i,
+          ]
+        : [
+            /\b(?:add-reference|add-to-prompt|ingredient|add\s+to\s+prompt|a[ñn]adir\s+a\s+(?:la\s+)?petici[oó]n|agregar\s+al?\s+prompt|use\s+in\s+prompt)\b/i,
+            /\b(?:use\s+as\s+(?:reference|ingredient)|add\s+(?:as\s+)?(?:reference|ingredient)|usar\s+como\s+(?:referencia|ingrediente)|a[ñn]adir\s+(?:como\s+)?(?:referencia|ingrediente)|reference|referencia|ingredient|ingrediente)\b/i,
+            ...(intent.mediaType === 'video' && !intent.startFrameAssetId
+              ? []
+              : []),
+          ];
+
+    for (const re of patterns) {
+      const hit = usable.find((el) => re.test(readControlActionText(el)));
+      if (hit) return hit;
+    }
+
+    const iconHit = usable.find((el) => {
+      const iconName = (el.querySelector?.('mat-icon')?.textContent || '').trim().toLowerCase();
+      if (role === 'start_frame' && intent.mediaType === 'video') {
+        if (
+          iconName === 'movie_filter' ||
+          iconName === 'animation' ||
+          iconName === 'auto_awesome_motion'
+        ) {
+          return true;
+        }
+      }
+      return (
+        iconName === 'add_photo_alternate' ||
+        iconName === 'add_to_photos' ||
+        iconName === 'post_add' ||
+        iconName === 'playlist_add'
+      );
+    });
+    return iconHit || null;
+  }
+
+  function findPickerOptionMatchingAsset(pickerRoots, meta) {
+    for (const root of pickerRoots) {
+      if (!root || typeof root.querySelectorAll !== 'function') continue;
+      const items = Array.from(
+        root.querySelectorAll(
+          '[data-asset-id], [data-flow-asset-id], [data-media-id], [data-flowbeam-asset-id], [role="option"], [role="gridcell"], [role="listitem"], [role="menuitem"], button, [role="button"], figure, flow-grid-tile-container, img'
+        )
+      ).filter((el) => !isFileUploadControl(el));
+
+      // 1. Direct ID attribute match
+      const byId = items.find((el) => {
+        const attrs = [
+          el.getAttribute?.('data-asset-id'),
+          el.getAttribute?.('data-flow-asset-id'),
+          el.getAttribute?.('data-media-id'),
+          el.getAttribute?.('data-flowbeam-asset-id'),
+          el.getAttribute?.('data-id'),
+        ]
+          .filter(Boolean)
+          .map((v) => String(v).replace(/[^A-Za-z0-9_-]/g, ''));
+        return (
+          attrs.includes(meta.assetId) ||
+          (Boolean(meta.mediaId) && attrs.includes(meta.mediaId.replace(/[^A-Za-z0-9_-]/g, '')))
+        );
+      });
+      if (byId) {
+        return byId.closest?.('button, [role="option"], [role="menuitem"], [role="button"]') || byId;
+      }
+
+      // 2. Thumbnail URL / UUID match
+      if (meta.uuidFromSrc || meta.canonicalSrc) {
+        const lowerUuid = meta.uuidFromSrc ? meta.uuidFromSrc.toLowerCase() : '';
+        const bySrc = items.find((el) => {
+          const img = el.matches?.('img') ? el : el.querySelector?.('img');
+          const candidateSrc = img?.currentSrc || img?.src || img?.getAttribute?.('src') || '';
+          const styleBg = el.getAttribute?.('style') || '';
+          if (
+            lowerUuid &&
+            (candidateSrc.toLowerCase().includes(lowerUuid) || styleBg.toLowerCase().includes(lowerUuid))
+          ) {
+            return true;
+          }
+          if (meta.canonicalSrc && candidateSrc) {
+            return normalizeMediaSeedUrl(candidateSrc) === meta.canonicalSrc;
+          }
+          return false;
+        });
+        if (bySrc) {
+          return bySrc.closest?.('button, [role="option"], [role="menuitem"], [role="button"]') || bySrc;
+        }
+      }
+
+      // 3. Non-generic title / prompt label match
+      if (meta.title && !isGenericGeneratedAriaLabel(meta.title)) {
+        const targetTitle = meta.title.toLowerCase();
+        const byTitle = items.find((el) => {
+          const txt = [
+            el.getAttribute?.('aria-label'),
+            el.getAttribute?.('data-prompt'),
+            el.getAttribute?.('alt'),
+            el.querySelector?.('img')?.getAttribute?.('alt'),
+            el.textContent,
+          ]
+            .filter(Boolean)
+            .join(' ')
+            .replace(/\s+/g, ' ')
+            .trim()
+            .toLowerCase();
+          return txt === targetTitle || (targetTitle.length >= 12 && txt.includes(targetTitle));
+        });
+        if (byTitle) {
+          return byTitle.closest?.('button, [role="option"], [role="menuitem"], [role="button"]') || byTitle;
+        }
+      }
+    }
+    return null;
+  }
+
+  function findComposerAttachmentTrigger(composerRoot, role) {
+    if (!composerRoot || typeof composerRoot.querySelectorAll !== 'function') {
+      return null;
+    }
+    const candidates = Array.from(
+      composerRoot.querySelectorAll(
+        'button, [role="button"], [data-flow-slot], [data-testid*="start-frame" i], [data-testid*="add-frame" i], [data-testid*="ingredient" i], [data-testid*="reference" i]'
+      )
+    ).filter((el) => {
+      if (el.disabled || el.getAttribute?.('aria-disabled') === 'true') return false;
+      if (el.closest?.('.direct-command-chip, .settings-trigger-button')) return false;
+      if (el.classList?.contains('settings-trigger-button') || el.classList?.contains('generate-icon-button')) {
+        return false;
+      }
+      if (isFileUploadControl(el)) return false;
+      const lbl = readControlActionText(el).toLowerCase();
+      if (
+        lbl.includes('settings trigger') ||
+        lbl.includes('start generation') ||
+        lbl.includes('iniciar generaci') ||
+        lbl.includes('clear prompt') ||
+        isRemovableAttachmentButtonLabel(lbl)
+      ) {
+        return false;
+      }
+      return true;
+    });
+
+    const specificRe =
+      role === 'start_frame'
+        ? /\b(?:start[-_\s]?frame|first[-_\s]?frame|opening[-_\s]?frame|add[-_\s]?frame|fotograma\s+inicial|primer\s+fotograma|a[ñn]adir\s+fotograma)\b/i
+        : /\b(?:add[-_\s]?ingredient|ingredients?|add[-_\s]?reference|references?|add[-_\s]?image|add\s+to\s+prompt|a[ñn]adir\s+ingrediente|ingredientes?|a[ñn]adir\s+referencia|referencias?|a[ñn]adir\s+imagen)\b/i;
+
+    const specificHit = candidates.find((el) => {
+      const slotAttr = (el.getAttribute?.('data-flow-slot') || el.getAttribute?.('data-testid') || '').toLowerCase();
+      return specificRe.test(slotAttr) || specificRe.test(readControlActionText(el));
+    });
+    if (specificHit) return specificHit;
+
+    return (
+      candidates.find((el) => {
+        const lbl = readControlActionText(el);
+        if (/\b(?:add\s+media|add\s+asset|attach|add\s+to\s+prompt|adjuntar|a[ñn]adir)\b/i.test(lbl)) {
+          return true;
+        }
+        const trimmed = (el.textContent || '').trim();
+        if (trimmed === '+') return true;
+        const iconTxt = (el.querySelector?.('mat-icon')?.textContent || '').trim().toLowerCase();
+        return (
+          iconTxt === 'add' ||
+          iconTxt === 'add_circle' ||
+          iconTxt === 'add_photo_alternate' ||
+          iconTxt === 'attach_file'
+        );
+      }) || null
+    );
+  }
+
+  async function attachSingleProjectCardToComposer(card, meta, role, intent) {
+    const initialComposer = findComposerContainer();
+    const beforeSnap = readComposerAttachmentSnapshot(initialComposer);
+
+    const isNowAttached = async () => {
+      await nextAnimationFrame();
+      const nowSnap = readComposerAttachmentSnapshot(findComposerContainer());
+      return (
+        nowSnap.count > beforeSnap.count ||
+        (!beforeSnap.matchesAsset(meta) && nowSnap.matchesAsset(meta))
+      );
+    };
+
+    const waitForAttachmentVerification = async (ticks = 8, intervalMs = 110) => {
+      for (let t = 0; t < ticks; t += 1) {
+        if (await isNowAttached()) return true;
+        await sleepMs(intervalMs);
+      }
+      return isNowAttached();
+    };
+
+    // 1. Tile hover / action button (or tile overflow "More" menu)
+    await revealTileHoverControls(card);
+    const cardButtons = Array.from(card.querySelectorAll?.('button, [role="button"]') || []);
+    const directTileBtn = pickBestTileAttachControl(cardButtons, role, intent);
+    if (directTileBtn) {
+      clickAngularControl(directTileBtn);
+      if (await waitForAttachmentVerification()) {
+        return { ok: true, method: 'tile_action' };
+      }
+    } else {
+      const moreMenuBtn = cardButtons.find((btn) => {
+        const iconTxt = (btn.querySelector?.('mat-icon')?.textContent || '').trim().toLowerCase();
+        const lbl = readControlActionText(btn).toLowerCase();
+        return (
+          iconTxt === 'more_vert' ||
+          iconTxt === 'more_horiz' ||
+          /\b(?:more\s+options|more\s+actions|m[aá]s\s+opciones|m[aá]s\s+acciones)\b/i.test(lbl)
+        );
+      });
+      if (moreMenuBtn) {
+        clickAngularControl(moreMenuBtn);
+        await sleepMs(180);
+        const menuControls = Array.from(
+          document.querySelectorAll('.cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane button')
+        );
+        const menuHit = pickBestTileAttachControl(menuControls, role, intent);
+        if (menuHit) {
+          clickAngularControl(menuHit);
+          if (await waitForAttachmentVerification()) {
+            return { ok: true, method: 'tile_menu' };
+          }
+        } else {
+          (document.activeElement || document.body).dispatchEvent(
+            new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true, cancelable: true })
+          );
+          await sleepMs(120);
+        }
+      }
+    }
+
+    // 2. Composer "+" / "Add frame" / "Start frame" / "Ingredients" picker or armed slot
+    const composerTrigger = findComposerAttachmentTrigger(findComposerContainer(), role);
+    if (composerTrigger) {
+      const preExistingOverlays = new Set(
+        document.querySelectorAll('.cdk-overlay-pane, [role="dialog"], [data-flow-asset-picker]')
+      );
+      clickAngularControl(composerTrigger);
+      await sleepMs(220);
+      await nextAnimationFrame();
+
+      // Check for intermediate submenu ("From project" / "Start frame" / "Ingredients", never OS file upload)
+      const submenuItems = Array.from(
+        document.querySelectorAll('.cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane button')
+      ).filter((el) => !isFileUploadControl(el));
+      const projectSubmenu = submenuItems.find((el) => {
+        const lbl = readControlActionText(el);
+        return /\b(?:from\s+project|select\s+from\s+project|project\s+assets?|library|desde\s+el\s+proyecto|activos\s+del\s+proyecto|galer[ií]a)\b/i.test(
+          lbl
+        );
+      });
+      if (projectSubmenu) {
+        clickAngularControl(projectSubmenu);
+        await sleepMs(240);
+        await nextAnimationFrame();
+      }
+
+      const currentOverlays = Array.from(
+        document.querySelectorAll(
+          '.cdk-overlay-pane, [role="dialog"], [role="listbox"], [data-flow-asset-picker], [class*="asset-picker" i], [class*="media-picker" i]'
+        )
+      );
+      const newOverlays = currentOverlays.filter((el) => !preExistingOverlays.has(el));
+      const pickerRoots = newOverlays.length > 0 ? [...newOverlays.reverse()] : currentOverlays;
+
+      const pickerHit = findPickerOptionMatchingAsset(pickerRoots, meta);
+      if (pickerHit) {
+        clickAngularControl(pickerHit);
+        await sleepMs(200);
+        const confirmBtn = pickerRoots
+          .flatMap((root) => Array.from(root.querySelectorAll('button')))
+          .find((btn) =>
+            /^\s*(?:add|select|use|confirm|done|apply|a[ñn]adir|seleccionar|usar|confirmar|listo)\s*$/i.test(
+              (btn.textContent || btn.getAttribute('aria-label') || '').trim()
+            )
+          );
+        if (confirmBtn && !confirmBtn.disabled) {
+          clickAngularControl(confirmBtn);
+          await sleepMs(180);
+        }
+        if (await waitForAttachmentVerification()) {
+          await clearCdkBackdrops();
+          return { ok: true, method: 'composer_picker' };
+        }
+      } else if (newOverlays.length === 0) {
+        // Canvas-selection mode: composer slot armed selection directly from project grid tile
+        const canvasClickTarget =
+          card.querySelector?.('flow-image-tile, img, [role="button"]') || card;
+        clickAngularControl(canvasClickTarget);
+        if (await waitForAttachmentVerification()) {
+          return { ok: true, method: 'armed_canvas_select' };
+        }
+      }
+
+      (document.activeElement || document.body).dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true, cancelable: true })
+      );
+      await clearCdkBackdrops();
+    }
+
+    // 3. HTML5 Drag-and-Drop onto composer dropzone / slot
+    const dropTarget =
+      findComposerAttachmentTrigger(findComposerContainer(), role) ||
+      findComposerContainer() ||
+      findComposerInput();
+    if (dropTarget && typeof DragEvent === 'function') {
+      try {
+        const dt = typeof DataTransfer === 'function' ? new DataTransfer() : null;
+        if (dt) {
+          dt.setData('application/x-flow-asset-id', meta.assetId);
+          if (meta.src) {
+            dt.setData('text/uri-list', meta.src);
+            dt.setData('text/plain', meta.src);
+          } else {
+            dt.setData('text/plain', meta.assetId);
+          }
+        }
+        const dragSource = card.querySelector?.('[draggable="true"], img') || card;
+        const dragInit = { bubbles: true, cancelable: true, composed: true, dataTransfer: dt };
+        dragSource.dispatchEvent(new DragEvent('dragstart', dragInit));
+        dropTarget.dispatchEvent(new DragEvent('dragenter', dragInit));
+        dropTarget.dispatchEvent(new DragEvent('dragover', dragInit));
+        dropTarget.dispatchEvent(new DragEvent('drop', dragInit));
+        dragSource.dispatchEvent(new DragEvent('dragend', dragInit));
+        if (await waitForAttachmentVerification(5, 100)) {
+          return { ok: true, method: 'drag_drop' };
+        }
+      } catch {
+        // DragEvent synthesis unsupported in restricted environments; continue to fail-closed error
+      }
+    }
+
+    const roleLabel = role === 'start_frame' ? 'start-frame' : 'reference ingredient';
+    return {
+      ok: false,
+      code: 'ASSET_ATTACHMENT_FAILED',
+      error: `Located ${roleLabel} asset "${meta.assetId}" on the Flow project canvas, but could not verify an attachment chip or thumbnail in the prompt composer. Refusing unanchored generation.`,
+    };
+  }
+
+  async function attachProjectAssetsToComposer(intent) {
+    const queue = [];
+    if (intent.startFrameAssetId) {
+      queue.push({ assetId: intent.startFrameAssetId, role: 'start_frame' });
+    }
+    if (Array.isArray(intent.referenceAssetIds)) {
+      for (const refId of intent.referenceAssetIds) {
+        queue.push({ assetId: refId, role: 'reference' });
+      }
+    }
+    if (queue.length === 0) {
+      return { ok: true, attachedCount: 0 };
+    }
+
+    for (const item of queue) {
+      const card = await locateProjectCardOnGrid(item.assetId);
+      if (!card) {
+        const missingCode =
+          item.role === 'start_frame' ? 'START_FRAME_NOT_FOUND' : 'REFERENCE_ASSET_NOT_FOUND';
+        const missingLabel =
+          item.role === 'start_frame' ? 'Start-frame asset' : 'Reference ingredient asset';
+        return {
+          ok: false,
+          code: missingCode,
+          error: `${missingLabel} "${item.assetId}" was not found in the active Flow project canvas. Refusing unanchored generation to protect credits.`,
+        };
+      }
+
+      const meta = extractMountedCardMeta(card, item.assetId);
+      const attached = await attachSingleProjectCardToComposer(card, meta, item.role, intent);
+      if (!attached.ok) {
+        return attached;
+      }
+    }
+
+    return { ok: true, attachedCount: queue.length };
+  }
+
   async function populateComposerFields(intent) {
     await ensureFlowProjectCanvasOpen();
     await closeDockedAgentPanelIfOpen();
+    await clearComposerMediaAttachments();
+
+    const wantsAssetAttachment = Boolean(
+      intent.startFrameAssetId ||
+        (Array.isArray(intent.referenceAssetIds) && intent.referenceAssetIds.length > 0)
+    );
+    const expectedCommand =
+      intent.mediaType === 'image'
+        ? 'image'
+        : intent.startFrameAssetId
+          ? 'animate'
+          : 'video';
 
     const agentFirst = isAgentFirstComposer();
     let chipReady = false;
     if (agentFirst) {
       chipReady = await ensureAgentFirstDirectCommand(intent);
+      if (wantsAssetAttachment) {
+        const attachRes = await attachProjectAssetsToComposer(intent);
+        if (!attachRes.ok) {
+          return attachRes;
+        }
+        chipReady = chipReady || hasActiveDirectCommandChip(expectedCommand) || hasActiveDirectCommandChip();
+      }
     } else {
       await ensureManualComposerMode();
     }
@@ -1579,6 +2337,13 @@
       }
     }
 
+    if (!agentFirst && wantsAssetAttachment) {
+      const attachRes = await attachProjectAssetsToComposer(intent);
+      if (!attachRes.ok) {
+        return attachRes;
+      }
+    }
+
     await nextAnimationFrame();
     const input = findComposerInput();
     if (!input) {
@@ -1602,16 +2367,19 @@
       input.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: intent.prompt }));
       input.dispatchEvent(new Event('change', { bubbles: true }));
     } else {
-      // 1. Primary path: dispatch real ProseMirror EditorView transaction in MAIN world (preserves .direct-command-chip even when unfocused!)
+      // 1. Primary path: dispatch real ProseMirror EditorView transaction in MAIN world (preserves .direct-command-chip & inline chips even when unfocused!)
       const pmSet = await callProseMirrorBridge('set_prompt', intent.prompt);
       const probePrefix = intent.prompt.slice(0, 20).trim();
       if (!pmSet?.ok || !(input.textContent || '').includes(probePrefix)) {
         triggerRealClick(input);
         input.focus();
-        const chipInside = input.querySelector?.('.direct-command-chip');
-        if (chipInside) {
-          // Never call input.replaceChildren() when .direct-command-chip lives inside ProseMirror!
-          let chipRoot = chipInside;
+        const inlineChips = input.querySelectorAll?.(
+          '.direct-command-chip, .attachment-chip, .ingredient-chip, .reference-chip, .frame-chip, [data-flow-attached-asset]'
+        );
+        const lastChip = inlineChips && inlineChips.length > 0 ? inlineChips[inlineChips.length - 1] : null;
+        if (lastChip) {
+          // Never call input.replaceChildren() when inline command or attachment chips live inside ProseMirror!
+          let chipRoot = lastChip;
           while (
             chipRoot.parentElement &&
             chipRoot.parentElement !== input &&
@@ -1696,7 +2464,12 @@
 
     const populated = await populateComposerFields(intent);
     if (!populated.ok) {
-      return { ok: false, code: 'COMPOSER_NOT_FOUND', error: populated.error, status };
+      return {
+        ok: false,
+        code: populated.code || 'COMPOSER_NOT_FOUND',
+        error: populated.error,
+        status,
+      };
     }
 
     if (
@@ -1815,11 +2588,24 @@
   }
 
   async function scrapeVisibleAssetCardsOnce(limit = 40, globalAssignedIds = null) {
+    const composerRoot = findComposerContainer();
+    const isInsideComposerOrOverlay = (el) =>
+      Boolean(
+        (composerRoot && typeof composerRoot.contains === 'function' && composerRoot.contains(el)) ||
+          el.closest?.(
+            '[data-flow-composer], flow-prompt-box, flow-composer, .cdk-overlay-pane, .direct-command-chip, .attachment-chip, .ingredient-chip, .reference-chip, .frame-chip'
+          )
+      );
+
     const explicitCards = Array.from(
       document.querySelectorAll(
         'flow-grid-tile-container, [data-asset-id], [data-flow-asset-id], [data-media-id], [data-flowbeam-asset-id], article[data-id], [data-testid*="asset-card" i], main figure'
       )
-    ).filter((card) => !card.querySelector?.('flow-collection-tile, flow-error-tile'));
+    ).filter(
+      (card) =>
+        !isInsideComposerOrOverlay(card) &&
+        !card.querySelector?.('flow-collection-tile, flow-error-tile')
+    );
 
     const coveredMedia = new Set();
     for (const card of explicitCards) {
@@ -2231,10 +3017,19 @@
   }
 
   function findMountedCardByAssetId(assetId) {
+    const composerRoot = findComposerContainer();
     const allCards = document.querySelectorAll(
       'flow-grid-tile-container, [data-asset-id], [data-flow-asset-id], [data-media-id], [data-flowbeam-asset-id], article[data-id], [data-testid*="asset-card" i], main figure, main video, video'
     );
     for (const card of allCards) {
+      if (
+        (composerRoot && typeof composerRoot.contains === 'function' && composerRoot.contains(card)) ||
+        card.closest?.(
+          '[data-flow-composer], flow-prompt-box, flow-composer, .cdk-overlay-pane, .direct-command-chip, .attachment-chip, .ingredient-chip, .reference-chip, .frame-chip'
+        )
+      ) {
+        continue;
+      }
       const nestedMediaId =
         card.querySelector?.('[data-media-id]')?.getAttribute('data-media-id') || '';
       const candidates = [
