@@ -23,7 +23,7 @@ import {
   validateAgentIntent,
 } from './protocol.js';
 
-const SW_BUILD = '0.1.19';
+const SW_BUILD = '0.1.20';
 const HEARTBEAT_ALARM = 'flowbeam-heartbeat';
 const BURST_WINDOW_MS = 10 * 60 * 1_000;
 const CHECKPOINT_TIMEOUT_MS = 120_000;
@@ -1918,7 +1918,11 @@ function executeProseMirrorMainWorldOp(op, rawText) {
       );
       cur = cur.parentElement;
     }
-    const btnInfos = collectSubmitButtonCandidates().map(({ btn: _b, ...meta }) => meta);
+    const btnInfos = collectSubmitButtonCandidates().map(({ btn, ...meta }) => ({
+      ...meta,
+      hasZoneClick: Boolean(btn.__zone_symbol__clickfalse?.length || btn.__zone_symbol__clicktrue?.length),
+      hasNgCtx: Boolean(btn.__ngContext__),
+    }));
     const banner = document.querySelector('flow-retention-optin-banner, flow-banner');
     const bannerHeight = banner ? Math.round(banner.getBoundingClientRect?.()?.height || banner.offsetHeight || 0) : 0;
     const bannerButtons =
@@ -1927,6 +1931,31 @@ function executeProseMirrorMainWorldOp(op, rawText) {
             (b.getAttribute('aria-label') || b.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 32)
           )
         : [];
+    const chatFeed = document.querySelector('flow-chat-feed');
+    const feedChildren = chatFeed ? Array.from(chatFeed.querySelectorAll('*')) : [];
+    const feedFlowTags = Array.from(
+      new Set(
+        feedChildren
+          .slice(Math.max(0, feedChildren.length - 120))
+          .map((el) => el.tagName?.toLowerCase() || '')
+          .filter((t) => t.startsWith('flow-'))
+      )
+    );
+    const lastBubbles = Array.from(document.querySelectorAll('flow-chat-request-bubble'));
+    const lastBubble = lastBubbles.length > 0 ? lastBubbles[lastBubbles.length - 1] : null;
+    const afterLastBubble = lastBubble?.parentElement?.nextElementSibling || lastBubble?.nextElementSibling || null;
+    const redactText = (s) =>
+      String(s || '')
+        .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+/g, 'ACCT')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 140);
+    const snackbars = Array.from(
+      document.querySelectorAll('.mat-mdc-snack-bar-container, [role="alert"], .cdk-overlay-pane')
+    )
+      .map((el) => redactText(el.textContent))
+      .filter(Boolean)
+      .slice(0, 4);
     return {
       ok: true,
       hasPmView: Boolean(view),
@@ -1934,8 +1963,12 @@ function executeProseMirrorMainWorldOp(op, rawText) {
       buttons: btnInfos.slice(0, 14),
       bannerHeight,
       bannerButtons,
-      bubblesCount: document.querySelectorAll('flow-chat-request-bubble').length,
+      bubblesCount: lastBubbles.length,
       galleriesCount: document.querySelectorAll('flow-chat-media-gallery').length,
+      feedTailTags: feedFlowTags.slice(-12),
+      afterLastBubbleTag: afterLastBubble?.tagName?.toLowerCase() || 'none',
+      afterLastBubbleText: redactText(afterLastBubble?.textContent || ''),
+      snackbars,
     };
   }
 
@@ -2017,7 +2050,9 @@ function executeProseMirrorMainWorldOp(op, rawText) {
       }
 
       if (op === 'set_prompt') {
-        return pasteTextInMainWorld(text, true);
+        // Defer to content-script's DOMObserver setEditableText (insertText), which updates
+        // Angular's <flow-rich-text-editor> reactive model reliably unlike synthetic ClipboardEvent('paste').
+        return { ok: false, reason: 'defer_to_dom_observer' };
       }
 
       return { ok: false, reason: 'unknown_op' };

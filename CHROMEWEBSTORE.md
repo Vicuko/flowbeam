@@ -41,7 +41,7 @@ SUPPORT & DISCLAIMER
 Open-source repository, documentation, and issue tracker: https://github.com/Vicuko/flowbeam/issues
 FlowBeam is an independent open-source project and is not affiliated with, sponsored by, or endorsed by Google LLC.
 
-Version 0.1.19 — Recognized `<flow-base-prompt-box>`, guarded hidden `0×0` `.settings-trigger-button` overlays while in Agent conversational mode, and paired two-frame DOMObserver `'/' -> '/<command>'` slash-menu activation with MAIN-world `ClipboardEvent('paste')` prompt injection and `submit_composer`.
+Version 0.1.20 — Restored `DOMObserver` `insertText` prompt entry (`setEditableText`) for Angular `<flow-rich-text-editor>` reactive model binding (replacing synthetic `ClipboardEvent('paste')` when `pmViewDesc` is Closure-minified) and added 10-second fast-fail `SUBMIT_NOT_ACCEPTED` diagnostics.
 
 **Category** [REQUIRED]
 Developer Tools
@@ -143,7 +143,8 @@ https://github.com/Vicuko/flowbeam
 
 | Version | Date | Changes | Status |
 |---------|------|---------|--------|
-| `0.1.19` | 2026-12-24 | Use two-frame `DOMObserver` `insertText` (`'/' -> '/<command>'`) for slash-command chip activation (since ProseMirror slash-suggestion plugins ignore `ClipboardEvent('paste')`), ignore `0×0` hidden `.settings-trigger-button` elements while in Agent conversational mode, and target `<flow-base-prompt-box>` directly. | Ready to Package |
+| `0.1.20` | 2026-12-24 | Restore `DOMObserver` `insertText` (`setEditableText`) for prompt text population on `<flow-rich-text-editor>` when `pmViewDesc` is Closure-minified (ensuring Angular's reactive prompt control updates identically to `/video` batch generations) and add 10-second fast-fail `SUBMIT_NOT_ACCEPTED` diagnostics instead of waiting `190s` on unaccepted submissions. | Ready to Package |
+| `0.1.19` | 2026-12-24 | Use two-frame `DOMObserver` `insertText` (`'/' -> '/<command>'`) for slash-command chip activation (since ProseMirror slash-suggestion plugins ignore `ClipboardEvent('paste')`), ignore `0×0` hidden `.settings-trigger-button` elements while in Agent conversational mode, and target `<flow-base-prompt-box>` directly. | Superseded |
 | `0.1.18` | 2026-12-24 | Dispatch composer prompt submission in MAIN world (`submit_composer`) on the bottom-most visible `Start generation` control outside `<flow-chat-feed>`, exclude `.mat-mdc-button-disabled` interactive disabled buttons, and allow `findComposerContainer()` to climb up to `depth < 8` outside `<flow-chat-feed>` so outer composer toolbar actions are always reachable. | Superseded |
 | `0.1.17` | 2026-12-24 | Added Closure-resilient deep `EditorView` inspection plus MAIN-world `ClipboardEvent('paste')` / `beforeinput` prompt insertion for unfocused background tabs when `pmViewDesc` is minified, scoped `.direct-command-chip` lookup outside `<flow-chat-feed>` request bubbles, and recognized `<flow-chat-media-gallery>` media outputs. | Superseded |
 | `0.1.16` | 2026-12-24 | Filter `executeProseMirrorMainWorldOp` strictly to elements owning a live ProseMirror `EditorView` (preventing `<flow-editable-text>` nav-rail title inputs in document order from causing `no_pm_view` fallback), exclude `<flow-agent-session-thumbnail>` sidebar history images from canvas asset scraping, and exclude Agent sparkle icons from submit button matching. | Superseded |

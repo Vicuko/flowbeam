@@ -10,7 +10,7 @@
  */
 
 (() => {
-  const CONTENT_BUILD = '0.1.19';
+  const CONTENT_BUILD = '0.1.20';
   if (globalThis.__FLOWBEAM_CONTENT_BUILD__ === CONTENT_BUILD) {
     return;
   }
@@ -3229,6 +3229,8 @@
       };
     }
 
+    const initialBubblesCount = document.querySelectorAll('flow-chat-request-bubble').length;
+    const initialGalleriesCount = document.querySelectorAll('flow-chat-media-gallery').length;
     let clickedBtnDiag = (
       generateBtn.getAttribute('aria-label') ||
       generateBtn.textContent ||
@@ -3238,31 +3240,44 @@
       .trim()
       .slice(0, 28);
 
-    const mwSubmit = await callProseMirrorBridge('submit_composer', '');
-    if (mwSubmit?.ok) {
-      clickedBtnDiag = `mw:${mwSubmit.clickedLabel}@${(mwSubmit.rect || []).join(',')}`;
-    } else {
-      clickAngularControl(generateBtn);
-    }
+    // 1. Primary submit: standard Angular button click (proven across 8 video clips)
+    clickAngularControl(generateBtn);
 
-    // Verify prompt submission: if prompt text is still sitting in ProseMirror after 850ms,
-    // retry with isolated-world click sequence and MAIN-world ProseMirror Enter keydown.
+    const stillUnsubmittedInComposer = () => {
+      const hasText =
+        promptProbe.length >= 6 &&
+        Boolean((findComposerInput()?.textContent || '').includes(promptProbe));
+      const noNewBubbles =
+        document.querySelectorAll('flow-chat-request-bubble').length <= initialBubblesCount &&
+        document.querySelectorAll('flow-chat-media-gallery').length <= initialGalleriesCount;
+      const noStopBtn = !document.querySelector(
+        'button[aria-label*="Stop generation" i], button[aria-label*="Detener" i]'
+      );
+      return hasText && noNewBubbles && noStopBtn;
+    };
+
+    // 2. Progressive retry within 2.5s if prompt is still sitting unsubmitted in ProseMirror
     if (promptProbe.length >= 6) {
       await sleepMs(850);
       await nextAnimationFrame();
-      const stillInEditor = () =>
-        Boolean((findComposerInput()?.textContent || '').includes(promptProbe));
-      if (stillInEditor()) {
+      if (stillUnsubmittedInComposer()) {
+        const mwSubmit = await callProseMirrorBridge('submit_composer', '');
+        if (mwSubmit?.ok) {
+          clickedBtnDiag = `mw:${mwSubmit.clickedLabel}@${(mwSubmit.rect || []).join(',')}`;
+        }
+        await sleepMs(750);
+        await nextAnimationFrame();
+      }
+      if (stillUnsubmittedInComposer()) {
         const retryBtn = findGenerateButton() || generateBtn;
         if (retryBtn) {
           triggerRealClick(retryBtn);
-          await sleepMs(550);
-          await nextAnimationFrame();
+          await sleepMs(500);
         }
-        if (stillInEditor()) {
-          await callProseMirrorBridge('confirm_slash', 'submit');
-          await sleepMs(350);
-        }
+      }
+      if (stillUnsubmittedInComposer()) {
+        await callProseMirrorBridge('confirm_slash', 'submit');
+        await sleepMs(400);
       }
     }
 
@@ -3355,6 +3370,23 @@
           quotedCredits: quoteRes.quotedCredits,
           creditsCharged: measuredDelta,
           status: afterStatus,
+        };
+      }
+
+      if (
+        tickCount === 5 &&
+        Boolean(document.querySelector('flow-agent-chat-page, flow-base-prompt-box')) &&
+        stillUnsubmittedInComposer() &&
+        !/\b\d{1,3}\s*%/.test(document.querySelector('flow-chat-feed')?.innerText || '')
+      ) {
+        const mwDiag = await callProseMirrorBridge('inspect_composer', '');
+        const fastFailStatus = await scrapeFlowStatus();
+        return {
+          ok: false,
+          code: 'SUBMIT_NOT_ACCEPTED',
+          error: `Flow composer did not accept prompt submission within 10s (pmSet=${lastPmSetDiag}, btn=${clickedBtnDiag}, afterLastBubble=${mwDiag?.afterLastBubbleTag}:${mwDiag?.afterLastBubbleText || 'none'}, snackbars=[${(mwDiag?.snackbars || []).join(' | ')}], feedTail=[${(mwDiag?.feedTailTags || []).join(',')}]).`,
+          creditsCharged: 0,
+          status: fastFailStatus,
         };
       }
     }
