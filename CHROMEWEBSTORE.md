@@ -142,7 +142,8 @@ https://github.com/Vicuko/flowbeam
 
 | Version | Date | Changes | Status |
 |---------|------|---------|--------|
-| `0.1.5` | 2026-12-24 | Follow `flow.google.com/asb/*` HTTP 302 media export redirects in the MV3 service worker with narrow Google media CDN host permissions, post-redirect host validation, `50 MB` size cap, and `SHA-256` verification. | Ready to Package |
+| `0.1.6` | 2026-12-24 | Eliminated multi-video-tile `assetId` collisions when Google Flow assigns generic `"Generated video"` labels across consecutive clips, and hardened automatic return from detail player view to the project grid. | Ready to Package |
+| `0.1.5` | 2026-12-24 | Follow `flow.google.com/asb/*` HTTP 302 media export redirects in the MV3 service worker with narrow Google media CDN host permissions, post-redirect host validation, `50 MB` size cap, and `SHA-256` verification. | Superseded |
 | `0.1.4` | 2026-12-24 | Added zero-cookie service worker and relay media ingestion support for cross-origin pre-signed Google CDN MP4 streams. | Superseded |
 | `0.1.3` | 2026-12-24 | Added support for Google Flow Agent-First `/video`, `/image`, and `/animate` slash-command chips and `<flow-video-tile>` MP4 stream resolution. | Superseded |
 | `0.1.2` | 2026-12-24 | Eliminated Chrome 60-second background-tab timer throttling during quote and generation polling and added automatic content-script hot-upgrade on build mismatch. | Superseded |

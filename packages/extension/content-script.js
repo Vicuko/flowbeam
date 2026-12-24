@@ -10,7 +10,7 @@
  */
 
 (() => {
-  const CONTENT_BUILD = '0.1.5';
+  const CONTENT_BUILD = '0.1.6';
   if (globalThis.__FLOWBEAM_CONTENT_BUILD__ === CONTENT_BUILD) {
     return;
   }
@@ -167,8 +167,8 @@
     for (let i = 0; i < list.length; i += BATCH_SIZE) {
       await nextAnimationFrame();
       const slice = list.slice(i, i + BATCH_SIZE);
-      for (const el of slice) {
-        results.push(mapper(el));
+      for (let j = 0; j < slice.length; j += 1) {
+        results.push(mapper(slice[j], i + j));
       }
       if (i + BATCH_SIZE < list.length) {
         await yieldMainThread();
@@ -1493,7 +1493,19 @@
     return { quotedCredits: null, source: 'unavailable' };
   }
 
+  async function ensureProjectGridView() {
+    const closeOrBackBtn = document.querySelector(
+      'button[aria-label="Back button to go to previous page" i], .cdk-overlay-pane button[aria-label="Close" i], .cdk-overlay-pane button[aria-label*="cerrar" i]'
+    );
+    if (closeOrBackBtn && isElementVisibleInViewport(closeOrBackBtn, 12, 12)) {
+      clickAngularControl(closeOrBackBtn);
+      await sleepMs(300);
+      await nextAnimationFrame();
+    }
+  }
+
   async function handleFlowQuote(intent) {
+    await ensureProjectGridView();
     const status = await scrapeFlowStatus();
     if (status.tabState !== 'connected') {
       return {
@@ -1580,6 +1592,24 @@
     return null;
   }
 
+  function normalizeMediaSeedUrl(rawSrc) {
+    if (!rawSrc) return '';
+    try {
+      const u = new URL(rawSrc, globalThis.location?.origin || 'https://flow.google.com');
+      if (u.protocol === 'blob:') return rawSrc;
+      return `${u.origin}${u.pathname}`;
+    } catch {
+      return String(rawSrc).split('?')[0];
+    }
+  }
+
+  function isGenericGeneratedAriaLabel(label) {
+    if (!label) return true;
+    return /^(?:generated\s+(?:video|image|media|clip)|video\s+generado|imagen\s+generada)$/i.test(
+      label.trim()
+    );
+  }
+
   async function scrapeAssetCards(limit = 20) {
     const explicitCards = Array.from(
       document.querySelectorAll(
@@ -1604,8 +1634,9 @@
       Math.min(Math.max(1, limit), 100)
     );
 
+    const assignedIds = new Set();
     const seenIds = new Set();
-    const items = await mapElementsBatched(combinedNodes, (card) => {
+    const items = await mapElementsBatched(combinedNodes, (card, nodeIdx) => {
       const isDirectVideo = card.tagName?.toLowerCase() === 'video';
       const isDirectImg = card.tagName?.toLowerCase() === 'img';
       const hasFlowVideoTile = Boolean(card.querySelector?.('flow-video-tile'));
@@ -1619,6 +1650,7 @@
         '';
       const imgSrc = imgEl?.currentSrc || imgEl?.src || '';
       const src = videoSrc || imgSrc;
+      const canonicalSrc = normalizeMediaSeedUrl(src);
 
       const cardText = (card.innerText || card.textContent || '').trim();
       const hasPercentProgress = /\b\d{1,3}\s*%/.test(cardText);
@@ -1630,6 +1662,11 @@
         card.querySelector?.('[data-media-id]')?.getAttribute('data-media-id') || '';
       const uuidFromSrc = src.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i)?.[0] || '';
       const cardAriaLabel = (card.getAttribute('aria-label') || '').trim();
+      const existingStampedId = card.getAttribute('data-flowbeam-asset-id') || '';
+      const canReuseStampedId =
+        Boolean(existingStampedId) &&
+        !assignedIds.has(existingStampedId) &&
+        existingStampedId !== 'fbm_video_dbd2657b';
 
       let rawId =
         card.getAttribute('data-asset-id') ||
@@ -1637,18 +1674,33 @@
         card.getAttribute('data-media-id') ||
         nestedMediaId ||
         uuidFromSrc ||
-        card.getAttribute('data-flowbeam-asset-id') ||
+        (canReuseStampedId ? existingStampedId : '') ||
         card.getAttribute('data-id') ||
         card.id ||
         '';
       let safeId = rawId.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 80);
 
-      if (!safeId && (cardAriaLabel || src)) {
-        const stableSeed = hasFlowVideoTile && cardAriaLabel ? `title:${cardAriaLabel}` : src;
-        safeId = deriveDeterministicAssetId(stableSeed, mediaType, seenIds.size);
+      if (!safeId && (canonicalSrc || cardAriaLabel)) {
+        const stableSeed = canonicalSrc
+          ? canonicalSrc
+          : !isGenericGeneratedAriaLabel(cardAriaLabel)
+            ? `title:${cardAriaLabel}`
+            : `tile:${cardAriaLabel || mediaType}:${nodeIdx}`;
+        let salt = 0;
+        do {
+          safeId = deriveDeterministicAssetId(
+            salt === 0 ? stableSeed : `${stableSeed}#${salt}`,
+            mediaType,
+            salt
+          );
+          salt += 1;
+        } while (assignedIds.has(safeId) && salt < 100);
       }
-      if (safeId && card.getAttribute('data-flowbeam-asset-id') !== safeId) {
-        card.setAttribute('data-flowbeam-asset-id', safeId);
+      if (safeId) {
+        assignedIds.add(safeId);
+        if (card.getAttribute('data-flowbeam-asset-id') !== safeId) {
+          card.setAttribute('data-flowbeam-asset-id', safeId);
+        }
       }
 
       const title = (
