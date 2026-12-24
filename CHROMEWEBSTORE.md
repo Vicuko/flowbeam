@@ -1,6 +1,6 @@
 # Chrome Web Store Listing — FlowBeam — Remote MCP Bridge for Google Flow
 
-> Last Updated: 2026-12-22
+> Last Updated: 2026-12-24
 
 ## Store Listing
 
@@ -11,27 +11,36 @@ FlowBeam — Remote MCP Bridge for Google Flow
 Zero-trust remote MCP bridge & live credit telemetry for Google Flow. Zero cookies or auth tokens ever leave Chrome.
 
 **Detailed Description** [REQUIRED]
-Connect your active Google Flow session and monthly creative credits to your own remote development workspaces and Model Context Protocol (MCP) tools without ever exporting browser cookies or opening local debugging ports.
+Connect your active Google Flow creative workspace and monthly credits to your own remote development environments and Model Context Protocol (MCP) tools without ever exporting browser cookies or opening local debugging ports.
 
-Key Features
-Live Flow Credit & Model Telemetry: View your remaining Google Flow credits, active plan tier, and per-model generation costs before running a single prompt.
-Pre-Spend Credit Verification: Preview exact credit quotes directly from the Google Flow composer before approving or starting a generation.
-Human-First Spend Controls: Stay in Checkpoint mode to approve credit-spending requests with one click in the extension popup, or switch to Full-Auto within strict session and daily credit ceilings.
-Account Safety Guardrails: Built-in human pacing between generations, a rolling 10-minute burst cap, and an automatic pause whenever Google Flow requests human verification.
-Zero-Cost Default Exports: Exports completed videos and images at 1080p Upscaled (0 extra credits) by default while blocking paid 4K exports unless you explicitly opt in.
-One-Click Scoped 4-Hour Tokens: Mint short-lived, revocable session tokens capped to a specific credit allowance right from the toolbar popup.
+FEATURES
+• Accurate Flow Credit Telemetry — View your dedicated Google Flow credits separately from Google One AI Credits, alongside your plan tier and live per-model generation costs, before running a single prompt.
+• Pre-Spend Credit Quotes — Preview exact credit costs directly from the Google Flow composer before approving or launching an image or video generation.
+• Human-First Spend Controls — Stay in Checkpoint mode to approve or reject credit-spending requests with one click in the popup, or switch to Full-Auto within strict session and daily credit caps.
+• Flexible Scoped Access Tokens — Mint revocable agent tokens for 1 hour (short-term), 4 hours (mid-term), 12 hours (long-term), custom durations, or continuous workflows, each capped to a credit budget you choose.
+• Multi-Token Dashboard & Instant Revocation — Inspect all active tokens in one list and revoke individual tokens or all sessions immediately from the toolbar popup.
+• Account Safety Guardrails — Built-in natural pacing between generations, a rolling 10-minute burst limit, and an automatic pause whenever Google Flow asks for human verification.
+• Zero-Cost Default Media Exports — Streams completed videos and images at 1080p Upscaled (0 extra credits) with cryptographic integrity checks while blocking paid 4K exports unless you explicitly opt in.
 
-How to Use FlowBeam
-1. Deploy your private self-hosted FlowBeam Relay to your own Cloudflare account and set your `ADMIN_PAIRING_SECRET`.
-2. Open `https://flow.google.com/` in Chrome, sign in directly in your browser, and open the FlowBeam toolbar popup.
-3. Enter your Relay URL (`FLOWBEAM_RELAY_URL`) and `ADMIN_PAIRING_SECRET`, choose your daily credit ceiling, and click Save & Connect Relay.
-4. Click Mint 4h Agent Token to copy a short-lived `FLOWBEAM_RELAY_TOKEN` for your remote CLI or MCP client.
+HOW TO USE
+1. Deploy your private self-hosted FlowBeam Relay to your own Cloudflare account.
+2. Open https://flow.google.com/ in Chrome, sign in directly in your browser, and click the FlowBeam icon in your toolbar.
+3. Enter your self-hosted Relay URL, pairing secret, and daily credit limit, then click Save & Connect Relay.
+4. Select a token duration and credit allowance, click Mint Agent Token, and paste the token into your remote CLI or MCP client.
 
-Privacy & Credential Isolation
-FlowBeam operates strictly on `https://flow.google.com/*` and communicates exclusively with the self-hosted Relay URL you configure. Browser cookies, login credentials, raw email addresses, and browsing activity on other websites are never read, stored, or transmitted.
+PRIVACY
+FlowBeam does not collect, store, or sell personal data, and the developers operate zero analytics or proxy servers. Your settings stay locally on your device, and until you configure your own self-hosted Relay URL, FlowBeam makes zero external network requests. Browser cookies, Google sign-in credentials, raw email addresses, and browsing activity on other websites are never read or transmitted.
 
-Support & Feedback
-Report issues, review the open-source code, or request features at https://github.com/Vicuko/flowbeam/issues
+PERMISSIONS EXPLAINED
+• Access to flow.google.com — Reads visible Google Flow credit balances and model credit quotes, enters user-authorized prompts, and detects completed media tiles in your open Google Flow tab.
+• Access to storage.googleapis.com, googleusercontent.com, and googlevideo.com — Follows Google Flow media export redirects solely when you or your authorized token request a download of a generated video or image.
+• Storage, Tabs, Scripting, and Alarms — Saves your local relay preferences and daily credit counters on your computer, connects cleanly to an already-open Google Flow tab without forcing a page reload, and keeps your self-hosted relay connection responsive in the background.
+
+SUPPORT & DISCLAIMER
+Open-source repository, documentation, and issue tracker: https://github.com/Vicuko/flowbeam/issues
+FlowBeam is an independent open-source project and is not affiliated with, sponsored by, or endorsed by Google LLC.
+
+Version 0.1.5 — Added Google Flow /asb/ media export redirect streaming, multi-token session listing with per-token revocation, configurable token durations (1h, 4h, 12h, custom, undefined), and separated Google Flow vs. Google One AI credit balances.
 
 **Category** [REQUIRED]
 Developer Tools
@@ -49,55 +58,56 @@ English
 | Store Icon [REQUIRED] | 128×128 PNG | ✅ Ready | `packages/extension/icons/icon-128.png` |
 | Toolbar Icon (48px) | 48×48 PNG | ✅ Ready | `packages/extension/icons/icon-48.png` |
 | Favicon / Badge Icon (16px) | 16×16 PNG | ✅ Ready | `packages/extension/icons/icon-16.png` |
+| Submission ZIP Package (`v0.1.5`) | 10 files (`~211 KB`) | ✅ Ready (`npm run extension:pack`) | `dist/flowbeam-extension-v0.1.5.zip` |
 | Screenshot 1 [REQUIRED] | 1280×800 | 🟡 Capture before upload | `store-assets/screenshot-1-popup-telemetry.png` |
-| Screenshot 2 [RECOMMENDED] | 1280×800 | 🟡 Capture before upload | `store-assets/screenshot-2-checkpoint-approval.png` |
-| Screenshot 3 [RECOMMENDED] | 1280×800 | 🟡 Capture before upload | `store-assets/screenshot-3-mint-4h-token.png` |
+| Screenshot 2 [RECOMMENDED] | 1280×800 | 🟡 Capture before upload | `store-assets/screenshot-2-multi-token-sessions.png` |
+| Screenshot 3 [RECOMMENDED] | 1280×800 | 🟡 Capture before upload | `store-assets/screenshot-3-checkpoint-approval.png` |
 | Small Promo Tile [RECOMMENDED] | 440×280 | ⬜ Optional | `store-assets/promo-small-440x280.png` |
 
 ### Screenshot Notes
-1. **Screenshot 1**: Chrome window on `https://flow.google.com/` with the FlowBeam popup open displaying Live Flow Telemetry (masked account alias, credit balance, UTC daily cap, 10-minute burst meter, and green `Flow Connected` status pill).
-2. **Screenshot 2**: Checkpoint approval banner inside the FlowBeam popup showing an incoming video generation request with its pre-verified credit quote and Approve / Reject buttons.
-3. **Screenshot 3**: One-click 4-hour scoped session token minting panel (`FLOWBEAM_RELAY_TOKEN`) alongside adaptive dark-mode and light-mode popup views.
+1. **Screenshot 1 (`1280×800`)**: Chrome window on `https://flow.google.com/` with the FlowBeam popup open displaying Live Flow Telemetry (`ACCT-XXX · ULTRA`, separated Google Flow Credits vs. Google One AI Credits, UTC daily cap, 10-minute burst meter, and green `Flow Connected` + `WS Connected` pills).
+2. **Screenshot 2 (`1280×800`)**: Scoped Agent Access card showing the duration selector (`1h`, `4h`, `12h`, `Undefined`, `Custom`) and the Active Tokens list with individual `Revoke` and `Revoke All` controls.
+3. **Screenshot 3 (`1280×800`)**: Checkpoint approval banner inside the FlowBeam popup displaying an incoming video generation request with its pre-verified credit quote (`5 credits`) and `Approve` / `Reject` buttons.
 
 ## Permissions Justification
 
 | Permission | Type | Justification |
 |------------|------|---------------|
-| `storage` | permissions | Stores the user's self-hosted Relay URL (`FLOWBEAM_RELAY_URL`), pairing secret, daily credit ceiling, Checkpoint/Full-Auto preference, UTC daily credit spend counter, and rolling 10-minute burst timestamps locally on the device across service worker restarts. |
-| `alarms` | permissions | Runs a lightweight 30-second heartbeat alarm so the Manifest V3 background service worker keeps the outbound WebSocket connection (`/v1/ws`) to the user's self-hosted relay alive and refreshes Flow credit telemetry cleanly. |
-| `tabs` | permissions | Locates the user's open `https://flow.google.com/*` tab so typed status, credit-quote, generation, and asset-export messages are routed solely to the active Google Flow workspace tab. |
-| `scripting` | permissions | Injects the bundled `content-script.js` into an already-open `https://flow.google.com/*` tab right after installation or update so the user does not have to manually reload their active Google Flow project. |
-| `https://flow.google.com/*` | host_permissions | Reads visible Flow credit balances, model credit quotes, and user-requested media exports on `https://flow.google.com/*`, and submits user-authorized prompts in the Flow composer. |
-| `https://storage.googleapis.com/*` | host_permissions | Follows `https://flow.google.com/asb/*` 302 redirects to pre-signed Google Cloud Storage MP4/image blobs when the user explicitly requests a media export (`flow_download_asset`). |
-| `https://*.googleusercontent.com/*` | host_permissions | Downloads user-requested Flow output assets hosted on Google's cookie-isolated media CDN without exposing Google Account login cookies. |
-| `https://*.googlevideo.com/*` | host_permissions | Streams user-requested Flow video exports redirected to Google's video delivery CDN during explicit `flow_download_asset` requests. |
+| `storage` | permissions | Saves the user's self-hosted Relay URL (`FLOWBEAM_RELAY_URL`), pairing secret, daily credit ceiling, Checkpoint/Full-Auto mode, active token previews, UTC daily credit spend counter, and rolling 10-minute burst timestamps locally on the device. |
+| `alarms` | permissions | Runs a 30-second background heartbeat so the outbound connection to the user's self-hosted relay stays responsive and refreshes live Google Flow credit telemetry. |
+| `tabs` | permissions | Locates the user's open `https://flow.google.com/*` tab so status, credit-quote, generation, and media-export requests are routed exclusively to the active Google Flow tab. |
+| `scripting` | permissions | Connects `content-script.js` to an already-open `https://flow.google.com/*` tab immediately after extension installation or update so the user does not lose unsaved work by manually reloading Google Flow. |
+| `https://flow.google.com/*` | host_permissions | Reads visible Google Flow credit balances, plan tier, and composer credit quotes, submits user-authorized prompts, and initiates user-requested media exports on `https://flow.google.com/*`. |
+| `https://storage.googleapis.com/*` | host_permissions | Follows `https://flow.google.com/asb/*` HTTP 302 redirects to pre-signed Google Cloud Storage MP4 and image blobs solely when the user requests a media export (`flow_download_asset`). |
+| `https://*.googleusercontent.com/*` | host_permissions | Downloads user-requested Google Flow output media hosted on Google's cookie-isolated content delivery domain without accessing Google Account sign-in cookies. |
+| `https://*.googlevideo.com/*` | host_permissions | Streams user-requested Google Flow MP4 video exports redirected to Google's video delivery domain during explicit `flow_download_asset` downloads. |
 
 ## Self-Hosted Relay Endpoints & Environment Reference
 
 For reviewers and self-hosting operators auditing network traffic from `packages/extension`:
-- Outbound WebSocket tunnel: `GET /v1/ws` on the user-configured `FLOWBEAM_RELAY_URL`, authenticated with replay-guarded `HMAC-SHA256` handshake tickets (`flowbeam-hmac.*`) derived from `ADMIN_PAIRING_SECRET` rather than sending the raw secret in cleartext subprotocols or duplicate headers.
-- Scoped 4-hour token minting: `POST /v1/sessions` returning a short-lived `FLOWBEAM_RELAY_TOKEN` (`fbm_sess_<hex>`).
+- Outbound WebSocket tunnel: `GET /v1/ws` on the user-configured `FLOWBEAM_RELAY_URL`, authenticated with replay-guarded `HMAC-SHA256` subprotocol tickets (`flowbeam-secret.*` / `flowbeam-hmac.*`) derived from `ADMIN_PAIRING_SECRET`.
+- Scoped session management: `POST /v1/sessions` (mints `FLOWBEAM_RELAY_TOKEN` as `fbm_sess_<hex>` with configurable TTL), `GET /v1/sessions` (lists active masked tokens), `DELETE /v1/sessions/:sessionId` (per-token revocation), and `DELETE /v1/sessions` (revoke all).
 - Relay client & MCP endpoints consumed downstream: `GET /v1/status`, `POST /v1/intents`, `PUT /v1/assets/:assetId`, `GET /v1/assets/:assetId`, and `POST /mcp`.
-- Media export confinement: asset fetches run strictly against same-origin `blob:` URLs or allowlisted Google Flow media hosts (`flow.google.com`, `*.googleusercontent.com`, `*.googleapis.com`, `*.ggpht.com`, `*.gstatic.com`), revalidate post-redirect URLs, and enforce a `50 MB` export cap.
-- Packaging validation command: `npm run extension:pack` (`node ./scripts/pack-extension.mjs`).
+- Media export confinement: asset fetches run strictly against same-origin `blob:` URLs or allowlisted Google Flow media hosts (`flow.google.com`, `storage.googleapis.com`, `*.googleusercontent.com`, `*.googlevideo.com`, `*.ggpht.com`, `*.gstatic.com`), revalidate post-redirect URLs, verify `SHA-256` digests, and enforce a `50 MB` export cap.
+- Clean CWS ZIP builder: `npm run extension:pack` (`node ./scripts/pack-extension.mjs` -> `dist/flowbeam-extension-v0.1.5.zip`, excluding `.git/`, `node_modules/`, tests, and markdown docs).
 
 ## Privacy & Data Use
 
 ### Data Collection
 
-**Does the extension collect user data?** No third-party or developer data collection. When the user configures their own self-hosted Relay URL, PII-masked Flow credit telemetry and user-requested generated media are transmitted strictly to that user-owned endpoint.
+**Does the extension collect user data?** No developer or third-party data collection. Until the user enters and saves their own self-hosted `FLOWBEAM_RELAY_URL`, the extension performs zero external network requests. Once configured, PII-masked Flow credit telemetry and user-requested generated media are sent strictly to that user-owned relay endpoint.
 
 | Data Type | Collected by Developer? | Transmitted to User's Self-Hosted Relay? | Purpose | Shared with Third Parties? |
 |-----------|------------------------|------------------------------------------|---------|---------------------------|
-| Personally identifiable info | No | No (emails stripped to opaque `ACCT-XXX` alias locally) | Local account alias display only | No |
+| Personally identifiable info | No | No (emails stripped locally to opaque `ACCT-XXX` alias) | Local masked account alias display only | No |
 | Health info | No | No | Not applicable | No |
 | Financial info | No | No | Not applicable | No |
-| Authentication info | No | No (cookies & Google login tokens never touched; pairing secret authenticates only to user's own relay) | Authenticating user's browser to user's own self-hosted relay | No |
+| Authentication info | No | No (browser cookies & Google login tokens never read; pairing secret authenticates only to user's own relay) | Authenticating user's browser to user's own self-hosted relay | No |
 | Personal communications | No | No | Not applicable | No |
 | Location | No | No | Not applicable | No |
 | Web history | No | No | Not applicable | No |
 | User activity | No | No | Not applicable | No |
-| Website content | No | Yes (only Flow credit counts, model credit costs, and user-requested generated media assets from `https://flow.google.com/*`) | Core remote MCP bridge & credit budget enforcement | No |
+| Website content | No | Yes (only Flow credit counts, model credit quotes, and user-requested generated media from `https://flow.google.com/*`) | Core remote MCP bridge & credit budget enforcement | No |
 
 ### Data Use Certification
 - [x] Data is NOT sold to third parties
@@ -111,7 +121,7 @@ https://github.com/Vicuko/flowbeam/blob/main/PRIVACY.md
 
 ## Distribution
 
-**Visibility**: Public
+**Visibility**: Public (make `https://github.com/Vicuko/flowbeam` public prior to submitting so `PRIVACY.md` and `issues` return HTTP `200`)
 **Regions**: All regions
 
 ## Developer Info
@@ -132,10 +142,24 @@ https://github.com/Vicuko/flowbeam
 
 | Version | Date | Changes | Status |
 |---------|------|---------|--------|
-| `0.1.0` | 2026-12-22 | Initial Manifest V3 release with live Google Flow credit telemetry, pre-spend DOM quote verification, Checkpoint/Full-Auto modes, 15–35s CSPRNG pacing, 2-strike 403 circuit breaker, and 1-click 4-hour scoped session token minting. | Draft |
+| `0.1.5` | 2026-12-24 | Follow `flow.google.com/asb/*` HTTP 302 media export redirects in the MV3 service worker with narrow Google media CDN host permissions, post-redirect host validation, `50 MB` size cap, and `SHA-256` verification. | Ready to Package |
+| `0.1.4` | 2026-12-24 | Added zero-cookie service worker and relay media ingestion support for cross-origin pre-signed Google CDN MP4 streams. | Superseded |
+| `0.1.3` | 2026-12-24 | Added support for Google Flow Agent-First `/video`, `/image`, and `/animate` slash-command chips and `<flow-video-tile>` MP4 stream resolution. | Superseded |
+| `0.1.2` | 2026-12-24 | Eliminated Chrome 60-second background-tab timer throttling during quote and generation polling and added automatic content-script hot-upgrade on build mismatch. | Superseded |
+| `0.1.1` | 2026-12-24 | Added multi-token active session dashboard with per-token revocation, configurable token durations (`1h`, `4h`, `12h`, `Undefined`, `Custom`), separated Google Flow vs. Google One AI credit telemetry, and stale background worker reload banner. | Superseded |
+| `0.1.0` | 2026-12-22 | Initial Manifest V3 release with live Google Flow credit telemetry, pre-spend quote verification, Checkpoint/Full-Auto modes, 15–35s pacing jitter, 2-strike 403 circuit breaker, and scoped session token minting. | Draft |
 
 ## Review Notes
 
+### Copy-Paste Reviewer Instructions (Chrome Developer Dashboard -> "Instructions for Reviewers")
+1. FlowBeam connects an active `https://flow.google.com/` tab to a user-owned, self-hosted Cloudflare Worker relay (`https://github.com/Vicuko/flowbeam`). No developer-hosted backend exists, and zero external network calls are made until a user saves their own Relay URL.
+2. **Immediate Local Verification (No Relay Required)**:
+   - Install the extension, open `https://flow.google.com/` (signed in or signed out), and click the FlowBeam toolbar icon.
+   - Verify the popup renders Live Flow Telemetry, status pills (`Flow Connected` / `Login Required`), Autonomy Mode toggle (`Checkpoint` / `Full-Auto`), Token Duration selector (`1h`, `4h`, `12h`, `Undefined`, `Custom`), and Circuit Breaker status feedback with zero console errors and zero external network traffic.
+3. **Optional Full Relay Pairing Verification**:
+   - Deploy `packages/relay` to any free Cloudflare Workers account via `npx wrangler deploy` + `npx wrangler secret put ADMIN_PAIRING_SECRET`, paste the Worker URL and secret into the popup, click **Save & Connect Relay**, and click **Mint Agent Token**.
+
 ### Known Issues / Limitations
-- Requires an open, signed-in `https://flow.google.com/` tab in the same Chrome profile and a user-deployed FlowBeam Relay Worker URL (`FLOWBEAM_RELAY_URL`).
-- Never automates Google sign-in or anti-bot challenges; if a challenge appears on `https://flow.google.com/`, FlowBeam immediately pauses and displays a status notice so the human user can complete it directly in the tab.
+- Requires an open, signed-in `https://flow.google.com/` tab in the same Chrome profile and a user-deployed FlowBeam Relay Worker URL (`FLOWBEAM_RELAY_URL`) for remote CLI/MCP dispatch.
+- Never automates Google sign-in or anti-bot verification challenges; if a challenge appears on `https://flow.google.com/`, FlowBeam immediately pauses so the human user can complete it directly in the browser tab.
+- Ensure the `Contact Email` set in the Chrome Web Store Developer Dashboard is an actively monitored inbox (GitHub `noreply` addresses cannot receive CWS policy emails).
