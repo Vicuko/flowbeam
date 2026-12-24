@@ -10,7 +10,7 @@
  */
 
 (() => {
-  const CONTENT_BUILD = '0.1.13';
+  const CONTENT_BUILD = '0.1.14';
   if (globalThis.__FLOWBEAM_CONTENT_BUILD__ === CONTENT_BUILD) {
     return;
   }
@@ -1404,11 +1404,18 @@
     const quickChip = Array.from(
       document.querySelectorAll('button, [role="button"], mat-chip, mat-chip-option')
     ).find((el) => {
-      if (el.closest('flow-grid-tile-container, .direct-command-chip')) return false;
+      if (el.closest('flow-grid-tile-container, flow-image-tile, flow-collection-tile, .direct-command-chip')) {
+        return false;
+      }
       const txt = (el.textContent || el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
       return (
         new RegExp(`(?:^|\\s)/${command}\\b`, 'i').test(txt) ||
-        (command === 'video' && /^(?:videocam\s+)?(?:create\s+(?:a\s+)?video|crear\s+(?:un\s+)?v[ií]deo|\/video)$/i.test(txt))
+        (command === 'video' &&
+          /^(?:videocam\s+)?(?:create\s+(?:a\s+)?video|crear\s+(?:un\s+)?v[ií]deo|\/video)$/i.test(txt)) ||
+        (command === 'image' &&
+          /^(?:image\s+)?(?:create\s+(?:an?\s+)?image|crear\s+(?:una\s+)?imagen|\/image)$/i.test(txt)) ||
+        (command === 'animate' &&
+          /^(?:animation\s+|movie_filter\s+)?(?:animate(?:\s+image)?|animar(?:\s+imagen)?|\/animate)$/i.test(txt))
       );
     });
     if (quickChip) {
@@ -1433,13 +1440,16 @@
     const findSlashMenuOption = () => {
       const options = Array.from(
         document.querySelectorAll(
-          '[role="listbox"] [role="option"], .cdk-overlay-pane [role="option"], [role="menu"] [role="menuitem"], .cdk-overlay-pane [role="menuitemradio"], .cdk-overlay-pane button, [class*="command" i] [role="option"], [class*="command" i] button, [class*="slash" i] [role="option"]'
+          '[role="listbox"] [role="option"], .cdk-overlay-pane [role="option"], [role="menu"] [role="menuitem"], .cdk-overlay-pane [role="menuitemradio"], .cdk-overlay-pane button, .cdk-overlay-pane mat-list-item, [class*="command" i] [role="option"], [class*="command" i] button, [class*="command" i] [role="button"], [class*="slash" i] [role="option"], [class*="slash" i] button, [class*="suggestion" i] [role="option"], [class*="suggestion" i] button, [class*="suggestion" i] li'
         )
-      ).filter((el) => !el.closest('.direct-command-chip'));
+      ).filter((el) => !el.closest('.direct-command-chip, flow-grid-tile-container'));
       return (
         options.find((opt) => {
           const txt = (opt.textContent || opt.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
-          return txt.includes(`/${command}`) || (txt.includes('/') && cmdRegex.test(txt));
+          return (
+            new RegExp(`(?:^|\\s)/${command}\\b`, 'i').test(txt) ||
+            (txt.includes('/') && cmdRegex.test(txt))
+          );
         }) ||
         options.find((opt) => {
           if (!opt.closest('.cdk-overlay-pane, [role="listbox"], [role="menu"]')) return false;
@@ -1451,12 +1461,21 @@
     };
 
     for (let attempt = 0; attempt < 3; attempt += 1) {
+      if (attempt > 0 && !hasActiveDirectCommandChip(command)) {
+        const wrongRemoveBtn = findRemoveCommandButton();
+        if (wrongRemoveBtn) {
+          clickAngularControl(wrongRemoveBtn);
+          await sleepMs(220);
+        }
+      }
+
       let cmdOption = findSlashMenuOption();
       if (!cmdOption) {
         const input = findComposerInput();
         if (!input) return false;
 
-        const typed = attempt === 0 ? '/' : `/${command}`;
+        // Always filter directly to `/<command>` so non-first commands (/image, /animate) become item #1!
+        const typed = `/${command}`;
         const pmSlash = await callProseMirrorBridge('trigger_slash', typed);
 
         if (!pmSlash?.ok) {
@@ -1474,7 +1493,7 @@
           );
         }
 
-        for (let t = 0; t < 15 && !cmdOption; t += 1) {
+        for (let t = 0; t < 12 && !cmdOption; t += 1) {
           await sleepMs(120);
           if (hasActiveDirectCommandChip(command)) return true;
           cmdOption = findSlashMenuOption();
@@ -1484,15 +1503,18 @@
       if (cmdOption) {
         clickAngularControl(cmdOption);
       } else {
-        const input = findComposerInput();
-        const targetEl = input?.querySelector?.('p') || input || document.body;
-        const keyName = attempt === 1 ? 'Tab' : 'Enter';
-        targetEl.dispatchEvent(
-          new KeyboardEvent('keydown', { key: keyName, code: keyName, bubbles: true, cancelable: true })
-        );
-        targetEl.dispatchEvent(
-          new KeyboardEvent('keyup', { key: keyName, code: keyName, bubbles: true, cancelable: true })
-        );
+        const pmConfirm = await callProseMirrorBridge('confirm_slash', command);
+        if (!pmConfirm?.ok) {
+          const input = findComposerInput();
+          const targetEl = input?.querySelector?.('p') || input || document.body;
+          const keyName = attempt === 1 ? 'Tab' : 'Enter';
+          targetEl.dispatchEvent(
+            new KeyboardEvent('keydown', { key: keyName, code: keyName, bubbles: true, cancelable: true })
+          );
+          targetEl.dispatchEvent(
+            new KeyboardEvent('keyup', { key: keyName, code: keyName, bubbles: true, cancelable: true })
+          );
+        }
       }
 
       for (let t = 0; t < 12; t += 1) {
@@ -1522,20 +1544,41 @@
 
     let current = input.parentElement || input;
     let best = current;
-    while (current && current !== document.body && current !== document.documentElement) {
+    let depth = 0;
+    const maxHeightPx =
+      typeof globalThis.innerHeight === 'number' && globalThis.innerHeight > 400
+        ? Math.min(380, Math.floor(globalThis.innerHeight * 0.48))
+        : 380;
+
+    while (
+      current &&
+      current !== document.body &&
+      current !== document.documentElement &&
+      depth < 4
+    ) {
       const tag = current.tagName?.toLowerCase() || '';
       if (
         tag === 'main' ||
+        tag === 'app-root' ||
         tag === 'cdk-virtual-scroll-viewport' ||
+        tag.includes('project-page') ||
+        tag.includes('project-view') ||
         current.classList?.contains('page-container') ||
         current.querySelector?.(
-          'flow-grid-tile-container, [data-testid*="asset-card" i], article[data-id], main figure'
+          '.page-container, cdk-virtual-scroll-viewport, [cdkscrollable], flow-grid-tile-container, flow-video-tile, flow-image-tile, flow-collection-tile, [data-testid*="asset-card" i], article[data-id], main figure'
         )
       ) {
         break;
       }
+      if (typeof current.getBoundingClientRect === 'function') {
+        const rect = current.getBoundingClientRect();
+        if (rect && rect.height > maxHeightPx) {
+          break;
+        }
+      }
       best = current;
       current = current.parentElement;
+      depth += 1;
     }
     return best;
   }
@@ -2496,6 +2539,9 @@
       };
     }
 
+    const activeDirectChip =
+      readChipLabelWithoutIcons(document.querySelector('.direct-command-chip')) || 'none';
+
     return {
       ok: true,
       quotedCredits: quote.quotedCredits,
@@ -2503,6 +2549,7 @@
       maxCredits: intent.maxCredits,
       withinBudget: quote.quotedCredits <= intent.maxCredits,
       manualModeConfirmed: true,
+      activeDirectChip,
       model: lastOverlayActiveModel || intent.model,
       mediaType: intent.mediaType,
       status: { ...status, modelsLive: refreshedModels },
@@ -2587,24 +2634,71 @@
     return Array.from(found);
   }
 
+  function isCanvasGridElement(el) {
+    return Boolean(
+      el?.closest?.(
+        'flow-grid-tile-container, flow-video-tile, flow-image-tile, flow-collection-tile, .page-container, cdk-virtual-scroll-viewport, [cdkscrollable]'
+      )
+    );
+  }
+
+  function isElementInsideComposerOrOverlay(el, composerRoot = null) {
+    if (!el) return false;
+    if (
+      el.closest?.(
+        '[data-flow-composer], flow-prompt-box, flow-composer, flow-agent-panel, .cdk-overlay-pane, .direct-command-chip, .attachment-chip, .ingredient-chip, .reference-chip, .frame-chip'
+      )
+    ) {
+      return true;
+    }
+    if (isCanvasGridElement(el)) {
+      return false;
+    }
+    return Boolean(
+      composerRoot && typeof composerRoot.contains === 'function' && composerRoot.contains(el)
+    );
+  }
+
+  function readDirectImageUrl(root) {
+    if (!root) return '';
+    const imgs = root.matches?.('img')
+      ? [root]
+      : Array.from(root.querySelectorAll?.('img') || []);
+    for (const img of imgs) {
+      const s = (img.currentSrc || img.src || img.getAttribute?.('src') || '').trim();
+      if (s && s !== 'data:,') return s;
+    }
+    const styledNodes = [
+      root,
+      ...Array.from(root.querySelectorAll?.('[style*="background-image" i]') || []),
+    ];
+    for (const node of styledNodes) {
+      const st = node.getAttribute?.('style') || '';
+      const m = /url\(["']?([^"')]+)["']?\)/i.exec(st);
+      if (m?.[1] && m[1] !== 'data:,') return m[1].trim();
+    }
+    return '';
+  }
+
   async function scrapeVisibleAssetCardsOnce(limit = 40, globalAssignedIds = null) {
     const composerRoot = findComposerContainer();
-    const isInsideComposerOrOverlay = (el) =>
-      Boolean(
-        (composerRoot && typeof composerRoot.contains === 'function' && composerRoot.contains(el)) ||
-          el.closest?.(
-            '[data-flow-composer], flow-prompt-box, flow-composer, .cdk-overlay-pane, .direct-command-chip, .attachment-chip, .ingredient-chip, .reference-chip, .frame-chip'
-          )
-      );
-
-    const explicitCards = Array.from(
+    const rawExplicitCards = Array.from(
       document.querySelectorAll(
-        'flow-grid-tile-container, [data-asset-id], [data-flow-asset-id], [data-media-id], [data-flowbeam-asset-id], article[data-id], [data-testid*="asset-card" i], main figure'
+        'flow-grid-tile-container, flow-image-tile, flow-video-tile, flow-collection-tile, [data-asset-id], [data-flow-asset-id], [data-media-id], [data-flowbeam-asset-id], article[data-id], [data-testid*="asset-card" i], main figure'
       )
     ).filter(
       (card) =>
-        !isInsideComposerOrOverlay(card) &&
-        !card.querySelector?.('flow-collection-tile, flow-error-tile')
+        !isElementInsideComposerOrOverlay(card, composerRoot) &&
+        !card.matches?.('flow-error-tile') &&
+        !card.querySelector?.('flow-error-tile')
+    );
+
+    // Deduplicate nested custom tile elements (e.g., flow-image-tile or flow-collection-tile inside flow-grid-tile-container)
+    const explicitCards = rawExplicitCards.filter(
+      (card) =>
+        !rawExplicitCards.some(
+          (other) => other !== card && typeof other.contains === 'function' && other.contains(card)
+        )
     );
 
     const coveredMedia = new Set();
@@ -2616,10 +2710,27 @@
     }
 
     const standaloneVideos = Array.from(document.querySelectorAll('main video, video')).filter(
-      (v) => !coveredMedia.has(v) && Boolean(v.currentSrc || v.src)
+      (v) =>
+        !coveredMedia.has(v) &&
+        !isElementInsideComposerOrOverlay(v, composerRoot) &&
+        Boolean(v.currentSrc || v.src)
     );
 
-    const combinedNodes = [...explicitCards, ...standaloneVideos].slice(
+    const standaloneImages = Array.from(document.querySelectorAll('main img, img')).filter((img) => {
+      if (coveredMedia.has(img)) return false;
+      if (isElementInsideComposerOrOverlay(img, composerRoot)) return false;
+      if (img.closest?.('header, nav')) return false;
+      const s = (img.currentSrc || img.src || img.getAttribute('src') || '').trim();
+      if (!/\/asb\/|googleusercontent\.com|storage\.googleapis\.com|\.ggpht\.com|^blob:/i.test(s)) {
+        return false;
+      }
+      if (img.width > 0 && img.width <= 56 && img.height > 0 && img.height <= 56) {
+        return false;
+      }
+      return true;
+    });
+
+    const combinedNodes = [...explicitCards, ...standaloneVideos, ...standaloneImages].slice(
       0,
       Math.min(Math.max(1, limit), 100)
     );
@@ -2627,9 +2738,15 @@
     const assignedIds = globalAssignedIds || new Set();
     const seenIds = new Set();
     const items = await mapElementsBatched(combinedNodes, (card, nodeIdx) => {
-      const isDirectVideo = card.tagName?.toLowerCase() === 'video';
-      const isDirectImg = card.tagName?.toLowerCase() === 'img';
-      const hasFlowVideoTile = Boolean(card.querySelector?.('flow-video-tile'));
+      const tagLower = card.tagName?.toLowerCase() || '';
+      const isDirectVideo = tagLower === 'video';
+      const isDirectImg = tagLower === 'img';
+      const hasFlowVideoTile =
+        tagLower === 'flow-video-tile' || Boolean(card.querySelector?.('flow-video-tile'));
+      const hasFlowImageTile =
+        tagLower === 'flow-image-tile' ||
+        tagLower === 'flow-collection-tile' ||
+        Boolean(card.querySelector?.('flow-image-tile, flow-collection-tile'));
       const videoEl = isDirectVideo ? card : card.querySelector?.('video');
       const imgEl = isDirectImg ? card : card.querySelector?.('img');
       const mediaType = isDirectVideo || hasFlowVideoTile || Boolean(videoEl) ? 'video' : 'image';
@@ -2638,7 +2755,7 @@
         videoEl?.src ||
         videoEl?.querySelector?.('source[src]')?.getAttribute('src') ||
         '';
-      const imgSrc = imgEl?.currentSrc || imgEl?.src || '';
+      const imgSrc = readDirectImageUrl(card);
       const src = videoSrc || imgSrc;
       const canonicalSrc = normalizeMediaSeedUrl(src);
 
@@ -2646,7 +2763,7 @@
       const hasPercentProgress = /\b\d{1,3}\s*%/.test(cardText);
       const isBusy =
         hasPercentProgress ||
-        (hasFlowVideoTile && !videoSrc && !imgSrc);
+        ((hasFlowVideoTile || hasFlowImageTile) && !videoSrc && !imgSrc);
 
       const nestedMediaId =
         card.querySelector?.('[data-media-id]')?.getAttribute('data-media-id') || '';
@@ -2902,10 +3019,16 @@
     }
 
     const timeoutStatus = await scrapeFlowStatus();
+    const diagGrid = document.querySelectorAll('flow-grid-tile-container').length;
+    const diagImg = document.querySelectorAll('flow-image-tile').length;
+    const diagVid = document.querySelectorAll('flow-video-tile').length;
+    const diagCol = document.querySelectorAll('flow-collection-tile').length;
+    const diagChip = readChipLabelWithoutIcons(document.querySelector('.direct-command-chip')) || 'none';
+    const diagPanel = Boolean(document.querySelector('flow-agent-panel'));
     return {
       ok: false,
       code: 'GENERATION_TIMEOUT',
-      error: 'Timed out waiting for Flow media card to finish rendering.',
+      error: `Timed out waiting for Flow media card to finish rendering (grid=${diagGrid}, imgTile=${diagImg}, vidTile=${diagVid}, colTile=${diagCol}, chip=${diagChip}, agentPanel=${diagPanel}).`,
       status: timeoutStatus,
     };
   }
@@ -3019,15 +3142,10 @@
   function findMountedCardByAssetId(assetId) {
     const composerRoot = findComposerContainer();
     const allCards = document.querySelectorAll(
-      'flow-grid-tile-container, [data-asset-id], [data-flow-asset-id], [data-media-id], [data-flowbeam-asset-id], article[data-id], [data-testid*="asset-card" i], main figure, main video, video'
+      'flow-grid-tile-container, flow-image-tile, flow-video-tile, flow-collection-tile, [data-asset-id], [data-flow-asset-id], [data-media-id], [data-flowbeam-asset-id], article[data-id], [data-testid*="asset-card" i], main figure, main video, video, main img, img'
     );
     for (const card of allCards) {
-      if (
-        (composerRoot && typeof composerRoot.contains === 'function' && composerRoot.contains(card)) ||
-        card.closest?.(
-          '[data-flow-composer], flow-prompt-box, flow-composer, .cdk-overlay-pane, .direct-command-chip, .attachment-chip, .ingredient-chip, .reference-chip, .frame-chip'
-        )
-      ) {
+      if (isElementInsideComposerOrOverlay(card, composerRoot)) {
         continue;
       }
       const nestedMediaId =
@@ -3114,6 +3232,7 @@
 
     const isVideoAsset =
       targetCard.tagName?.toLowerCase() === 'video' ||
+      targetCard.tagName?.toLowerCase() === 'flow-video-tile' ||
       Boolean(targetCard.querySelector?.('flow-video-tile, video'));
 
     // Check tier export link / menu option matching requested exportTier
@@ -3141,10 +3260,7 @@
       if (isVideoAsset) {
         downloadUrl = await resolveVideoStreamUrlFromCard(targetCard);
       } else {
-        const imgNode = targetCard.matches?.('img')
-          ? targetCard
-          : targetCard.querySelector?.('img');
-        downloadUrl = imgNode?.currentSrc || imgNode?.src || '';
+        downloadUrl = readDirectImageUrl(targetCard);
       }
     }
 

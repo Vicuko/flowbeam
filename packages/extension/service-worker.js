@@ -23,7 +23,7 @@ import {
   validateAgentIntent,
 } from './protocol.js';
 
-const SW_BUILD = '0.1.13';
+const SW_BUILD = '0.1.14';
 const HEARTBEAT_ALARM = 'flowbeam-heartbeat';
 const BURST_WINDOW_MS = 10 * 60 * 1_000;
 const CHECKPOINT_TIMEOUT_MS = 120_000;
@@ -1589,7 +1589,7 @@ function executeProseMirrorMainWorldOp(op, rawText) {
     const TextSelectionCtor = state.selection?.constructor;
 
     if (op === 'trigger_slash') {
-      // Clear document content cleanly to an empty paragraph, position cursor at pos 1, and trigger '/'
+      // 1. Clear document content cleanly to an empty paragraph and position cursor at pos 1
       let tr = state.tr;
       if (state.doc.content.size > 2) {
         tr = tr.delete(1, state.doc.content.size - 1);
@@ -1603,26 +1603,70 @@ function executeProseMirrorMainWorldOp(op, rawText) {
       }
       view.dispatch(tr);
 
-      const slashText = text || '/';
-      let handled = false;
-      if (typeof view.someProp === 'function') {
-        handled = Boolean(
-          view.someProp('handleTextInput', (fn) => fn(view, 1, 1, slashText))
-        );
-      }
-      if (!handled) {
-        const st2 = view.state;
-        let tr2 = st2.tr.insertText(slashText, 1, 1);
-        if (TextSelectionCtor?.create) {
-          try {
-            tr2 = tr2.setSelection(TextSelectionCtor.create(tr2.doc, 1 + slashText.length));
-          } catch {
-            // keep default selection
-          }
+      // 2. Always trigger bare '/' first so ProseMirror's slash-command suggestion plugin opens,
+      //    then append the filter suffix ('image' | 'animate' | 'video') so the desired command is item #1!
+      const rawSlash = text && text.startsWith('/') ? text : `/${text || ''}`;
+      const suffix = rawSlash.slice(1);
+
+      const insertViaPm = (chunk) => {
+        if (!chunk) return;
+        const pos = Math.max(1, view.state.doc.content.size - 1);
+        let handled = false;
+        if (typeof view.someProp === 'function') {
+          handled = Boolean(
+            view.someProp('handleTextInput', (fn) => fn(view, pos, pos, chunk))
+          );
         }
-        view.dispatch(tr2);
+        if (!handled) {
+          const curState = view.state;
+          let nextTr = curState.tr.insertText(chunk, pos, pos);
+          if (TextSelectionCtor?.create) {
+            try {
+              nextTr = nextTr.setSelection(
+                TextSelectionCtor.create(nextTr.doc, pos + chunk.length)
+              );
+            } catch {
+              // keep default selection
+            }
+          }
+          view.dispatch(nextTr);
+        }
+      };
+
+      insertViaPm('/');
+      if (suffix) {
+        insertViaPm(suffix);
       }
       return { ok: true, docText: view.state.doc.textContent };
+    }
+
+    if (op === 'confirm_slash') {
+      const enterDown = new KeyboardEvent('keydown', {
+        key: 'Enter',
+        code: 'Enter',
+        keyCode: 13,
+        which: 13,
+        bubbles: true,
+        cancelable: true,
+      });
+      let handled = false;
+      if (typeof view.someProp === 'function') {
+        handled = Boolean(view.someProp('handleKeyDown', (fn) => fn(view, enterDown)));
+      }
+      if (!handled) {
+        editorEl.dispatchEvent(enterDown);
+      }
+      editorEl.dispatchEvent(
+        new KeyboardEvent('keyup', {
+          key: 'Enter',
+          code: 'Enter',
+          keyCode: 13,
+          which: 13,
+          bubbles: true,
+          cancelable: true,
+        })
+      );
+      return { ok: true, handled, docText: view.state.doc.textContent };
     }
 
     if (op === 'set_prompt') {
@@ -1706,7 +1750,12 @@ function executeProseMirrorMainWorldOp(op, rawText) {
 
           if (type === 'FLOW_PROSEMIRROR_OP') {
             const tabId = sender?.tab?.id;
-            const op = message?.op === 'trigger_slash' ? 'trigger_slash' : 'set_prompt';
+            const op =
+              message?.op === 'trigger_slash'
+                ? 'trigger_slash'
+                : message?.op === 'confirm_slash'
+                  ? 'confirm_slash'
+                  : 'set_prompt';
             const text = String(message?.text ?? '').slice(0, 4500);
             if (!tabId || !chrome.scripting?.executeScript) {
               sendResponse({ ok: false, reason: 'scripting_unavailable' });

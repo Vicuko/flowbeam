@@ -171,11 +171,12 @@ describe('FlowBeam MV3 Extension, Cloudflare SQLite DO Relay & Cross-Doc Securit
       assert.equal(failoverPick.tab?.id, 303);
     });
 
-    it('enforces v0.1.13 version sync across manifest, service worker, content script, popup, and CWS docs plus fail-closed asset attachment guards', () => {
+    it('enforces exact version sync across manifest, service worker, content script, popup, and CWS docs plus fail-closed asset attachment & image tile guards', () => {
       const manifest = JSON.parse(
         fs.readFileSync(path.join(REPO_ROOT, 'packages', 'extension', 'manifest.json'), 'utf8')
       );
-      assert.equal(manifest.version, '0.1.13');
+      assert.match(manifest.version, /^\d+\.\d+\.\d+$/);
+      const escapedVer = manifest.version.replace(/\./g, '\\.');
 
       const swSrc = fs.readFileSync(
         path.join(REPO_ROOT, 'packages', 'extension', 'service-worker.js'),
@@ -191,16 +192,20 @@ describe('FlowBeam MV3 Extension, Cloudflare SQLite DO Relay & Cross-Doc Securit
       );
       const cwsDoc = fs.readFileSync(path.join(REPO_ROOT, 'CHROMEWEBSTORE.md'), 'utf8');
 
-      assert.match(swSrc, /const SW_BUILD = '0\.1\.13';/);
-      assert.match(contentSrc, /const CONTENT_BUILD = '0\.1\.13';/);
-      assert.match(popupSrc, /const POPUP_BUILD = '0\.1\.13';/);
-      assert.equal(cwsDoc.includes('0.1.13'), true);
+      assert.match(swSrc, new RegExp(`const SW_BUILD = '${escapedVer}';`));
+      assert.match(contentSrc, new RegExp(`const CONTENT_BUILD = '${escapedVer}';`));
+      assert.match(popupSrc, new RegExp(`const POPUP_BUILD = '${escapedVer}';`));
+      assert.equal(cwsDoc.includes(`| \`${manifest.version}\` |`), true);
 
       for (const token of [
         'attachProjectAssetsToComposer',
         'START_FRAME_NOT_FOUND',
         'REFERENCE_ASSET_NOT_FOUND',
         'ASSET_ATTACHMENT_FAILED',
+        'isCanvasGridElement',
+        'readDirectImageUrl',
+        'flow-image-tile',
+        'flow-collection-tile',
       ]) {
         assert.equal(
           contentSrc.includes(token),
@@ -208,6 +213,7 @@ describe('FlowBeam MV3 Extension, Cloudflare SQLite DO Relay & Cross-Doc Securit
           `Expected packages/extension/content-script.js to implement ${token}`
         );
       }
+      assert.equal(swSrc.includes("op === 'confirm_slash'"), true);
     });
 
     it('executes attachProjectAssetsToComposer in content-script.js: attaches via tile controls & composer picker, and fails closed when missing or unattached', async (t) => {
