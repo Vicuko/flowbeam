@@ -14,7 +14,10 @@ function resolveRelayShardName(request: Request, url: URL): string {
 }
 
 function isSupportedRelayRoute(method: string, pathname: string): boolean {
-  if ((method === "POST" || method === "DELETE") && pathname === "/v1/sessions") return true;
+  if ((method === "GET" || method === "POST" || method === "DELETE") && pathname === "/v1/sessions") {
+    return true;
+  }
+  if (method === "DELETE" && pathname.startsWith("/v1/sessions/")) return true;
   if (method === "GET" && pathname === "/v1/ws") return true;
   if (method === "GET" && pathname === "/v1/status") return true;
   if (method === "POST" && pathname === "/v1/intents") return true;

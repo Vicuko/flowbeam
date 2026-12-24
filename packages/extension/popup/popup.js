@@ -180,6 +180,8 @@ const els = {
   mintTokenBtn: document.getElementById('mint-token-btn'),
   copyTokenBtn: document.getElementById('copy-token-btn'),
   revokeTokenBtn: document.getElementById('revoke-token-btn'),
+  activeSessionsPanel: document.getElementById('active-sessions-panel'),
+  activeSessionsList: document.getElementById('active-sessions-list'),
   mintFeedback: document.getElementById('mint-feedback'),
   relayConfigForm: document.getElementById('relay-config-form'),
   relayUrlInput: document.getElementById('relay-url-input'),
@@ -339,8 +341,101 @@ function renderCheckpoints(queue = []) {
   els.checkpointList.replaceChildren(...nodes);
 }
 
+function renderActiveSessions(sessions = []) {
+  if (!els.activeSessionsPanel || !els.activeSessionsList) return;
+
+  const liveList = Array.isArray(sessions)
+    ? sessions.filter((item) => {
+        if (!item) return false;
+        if (item.unexpiring || item.ttlSec === 0) return true;
+        return Boolean(item.expiresAt && formatRemainingWindow(item.expiresAt));
+      })
+    : [];
+
+  if (liveList.length === 0) {
+    els.activeSessionsPanel.hidden = true;
+    els.activeSessionsList.replaceChildren();
+    els.sessionTtlBadge.textContent = 'No active tokens';
+    if (els.revokeTokenBtn) els.revokeTokenBtn.hidden = true;
+    return;
+  }
+
+  els.activeSessionsPanel.hidden = false;
+  if (liveList.length === 1) {
+    const only = liveList[0];
+    const windowTxt =
+      only.unexpiring || only.ttlSec === 0
+        ? 'No expiry'
+        : formatRemainingWindow(only.expiresAt) || 'Active';
+    els.sessionTtlBadge.textContent = `1 active · ${windowTxt}`;
+  } else {
+    els.sessionTtlBadge.textContent = `${liveList.length} active tokens`;
+  }
+
+  if (els.revokeTokenBtn) {
+    els.revokeTokenBtn.hidden = liveList.length < 2;
+    els.revokeTokenBtn.textContent = `Revoke All (${liveList.length})`;
+  }
+
+  const rows = liveList.map((item) => {
+    const li = document.createElement('li');
+    li.className = 'session-row';
+
+    const info = document.createElement('div');
+    info.className = 'session-row-info';
+
+    const tokenEl = document.createElement('span');
+    tokenEl.className = 'session-row-token';
+    tokenEl.textContent = item.tokenPreview || 'fbm_sess_...';
+
+    const metaEl = document.createElement('span');
+    metaEl.className = 'session-row-meta';
+    const spent = Number(item.spentCredits) || 0;
+    const max = Number(item.maxCredits) || 0;
+    const expiryTxt =
+      item.unexpiring || item.ttlSec === 0
+        ? 'No expiry'
+        : formatRemainingWindow(item.expiresAt) || 'Expiring';
+    metaEl.textContent = `${spent.toLocaleString()} / ${max.toLocaleString()} cr · ${expiryTxt}`;
+
+    info.append(tokenEl, metaEl);
+
+    const revokeBtn = document.createElement('button');
+    revokeBtn.type = 'button';
+    revokeBtn.className = 'btn btn-secondary btn-compact';
+    revokeBtn.textContent = 'Revoke';
+    revokeBtn.setAttribute('aria-label', `Revoke token ${item.tokenPreview || item.sessionId}`);
+    revokeBtn.addEventListener('click', async () => {
+      revokeBtn.disabled = true;
+      revokeBtn.textContent = 'Revoking…';
+      try {
+        const res = item.sessionId
+          ? await chrome.runtime.sendMessage({
+              type: 'REVOKE_SINGLE_SESSION',
+              sessionId: item.sessionId,
+            })
+          : await chrome.runtime.sendMessage({ type: 'REVOKE_SESSION_TOKENS' });
+        els.mintFeedback.hidden = false;
+        els.mintFeedback.textContent = res?.ok
+          ? `Revoked token ${item.tokenPreview || item.sessionId}.`
+          : res?.error || 'Failed to revoke token.';
+        await loadState();
+      } finally {
+        revokeBtn.disabled = false;
+        revokeBtn.textContent = 'Revoke';
+      }
+    });
+
+    li.append(info, revokeBtn);
+    return li;
+  });
+
+  els.activeSessionsList.replaceChildren(...rows);
+}
+
 function renderPopupState(state) {
-  const { config, telemetry, wsConnectionMeta, checkpointQueue, activeSessionMeta } = state;
+  const { config, telemetry, wsConnectionMeta, checkpointQueue, activeSessionMeta, activeSessions } =
+    state;
 
   const tabState = telemetry?.health?.tabState || 'offline';
   els.tabStatusPill.dataset.state = tabState;
@@ -397,25 +492,23 @@ function renderPopupState(state) {
   renderAutonomyMode(config?.autonomyMode || 'checkpoint');
   renderCheckpoints(checkpointQueue);
 
-  let hasLiveToken = false;
-  if (activeSessionMeta && (activeSessionMeta.unexpiring || activeSessionMeta.ttlSec === 0)) {
-    hasLiveToken = true;
-    els.sessionTtlBadge.textContent = `${activeSessionMeta.tokenPreview} · No expiry`;
-  } else if (activeSessionMeta && activeSessionMeta.expiresAt) {
-    const remainingText = formatRemainingWindow(activeSessionMeta.expiresAt);
-    if (remainingText) {
-      hasLiveToken = true;
-      els.sessionTtlBadge.textContent = `${activeSessionMeta.tokenPreview} · ${remainingText}`;
-    } else {
-      els.sessionTtlBadge.textContent = 'Session expired';
-    }
-  } else {
-    els.sessionTtlBadge.textContent = 'No active token';
-  }
-
-  if (els.revokeTokenBtn) {
-    els.revokeTokenBtn.hidden = !hasLiveToken;
-  }
+  const sessionsToRender =
+    Array.isArray(activeSessions) && activeSessions.length > 0
+      ? activeSessions
+      : activeSessionMeta
+        ? [
+            {
+              sessionId: activeSessionMeta.sessionId || '',
+              tokenPreview: activeSessionMeta.tokenPreview,
+              spentCredits: activeSessionMeta.spent || 0,
+              maxCredits: activeSessionMeta.maxSessionCredits || 0,
+              expiresAt: activeSessionMeta.expiresAt,
+              unexpiring: Boolean(activeSessionMeta.unexpiring),
+              ttlSec: activeSessionMeta.ttlSec ?? 0,
+            },
+          ]
+        : [];
+  renderActiveSessions(sessionsToRender);
 
   if (config) {
     if (!els.relayUrlInput.value && config.relayUrl) {
@@ -593,6 +686,7 @@ els.copyTokenBtn.addEventListener('click', async () => {
 });
 
 els.revokeTokenBtn?.addEventListener('click', async () => {
+  const prevLabel = els.revokeTokenBtn.textContent || 'Revoke All';
   els.revokeTokenBtn.disabled = true;
   els.revokeTokenBtn.textContent = 'Revoking…';
   try {
@@ -601,12 +695,14 @@ els.revokeTokenBtn?.addEventListener('click', async () => {
     els.copyTokenBtn.hidden = true;
     els.mintFeedback.hidden = false;
     els.mintFeedback.textContent = res?.ok
-      ? 'Active session tokens revoked on relay.'
+      ? 'All active session tokens revoked on relay.'
       : res?.error || 'Failed to revoke session tokens.';
     await loadState();
   } finally {
     els.revokeTokenBtn.disabled = false;
-    els.revokeTokenBtn.textContent = 'Revoke';
+    if (els.revokeTokenBtn.textContent === 'Revoking…') {
+      els.revokeTokenBtn.textContent = prevLabel;
+    }
   }
 });
 

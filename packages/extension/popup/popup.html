@@ -185,13 +185,20 @@
             <button type="button" id="copy-token-btn" class="btn btn-secondary" hidden>
               Copy Token
             </button>
-            <button type="button" id="revoke-token-btn" class="btn btn-secondary" hidden>
-              Revoke
-            </button>
           </div>
         </form>
 
         <output id="mint-feedback" class="token-output" aria-live="polite" hidden></output>
+
+        <div id="active-sessions-panel" class="sessions-panel" hidden>
+          <div class="sessions-header">
+            <span class="sessions-title">Active Tokens</span>
+            <button type="button" id="revoke-token-btn" class="btn btn-secondary btn-compact" hidden>
+              Revoke All
+            </button>
+          </div>
+          <ul id="active-sessions-list" class="session-list" aria-label="Active session tokens"></ul>
+        </div>
       </section>
 
       <!-- Relay & Daily Budget Setup -->

@@ -32,6 +32,7 @@ const POPUP_MESSAGE_TYPES = new Set([
   'SAVE_POPUP_CONFIG',
   'SET_AUTONOMY_MODE',
   'MINT_SESSION_TOKEN',
+  'REVOKE_SINGLE_SESSION',
   'REVOKE_SESSION_TOKENS',
   'RESOLVE_CHECKPOINT',
   'RESET_CIRCUIT_BREAKER',
@@ -968,7 +969,11 @@ async function mintScopedSessionToken(options = {}) {
   }
 
   const activeSessionMeta = {
-    tokenPreview: `${data.token.slice(0, 13)}...${data.token.slice(-4)}`,
+    sessionId: typeof data.sessionId === 'string' ? data.sessionId : '',
+    tokenPreview:
+      typeof data.tokenPreview === 'string' && data.tokenPreview
+        ? data.tokenPreview
+        : `${data.token.slice(0, 13)}...${data.token.slice(-4)}`,
     maxSessionCredits,
     spent: 0,
     ttlSec,
@@ -983,12 +988,109 @@ async function mintScopedSessionToken(options = {}) {
 
   return {
     ok: true,
+    sessionId: activeSessionMeta.sessionId,
+    tokenPreview: activeSessionMeta.tokenPreview,
     token: data.token,
     expiresAt: activeSessionMeta.expiresAt,
     unexpiring: activeSessionMeta.unexpiring,
     maxSessionCredits,
     ttlSec,
   };
+}
+
+async function listScopedSessionTokens() {
+  const config = await getConfig();
+  const endpoints = normalizeRelayEndpoints(config.relayUrl);
+  if (!endpoints || !config.adminSecret) {
+    return null;
+  }
+
+  try {
+    const resp = await fetch(`${endpoints.httpBase}/v1/sessions`, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${config.adminSecret}`,
+      },
+    });
+    if (!resp.ok) {
+      return null;
+    }
+    const data = await resp.json();
+    if (!data || !Array.isArray(data.sessions)) {
+      return null;
+    }
+    const { activeSessionMeta: cachedMeta } = await chrome.storage.session.get('activeSessionMeta');
+    const normalized = data.sessions.map((item) => {
+      const preview =
+        String(item.tokenPreview || '').includes('...#') &&
+        cachedMeta?.tokenPreview &&
+        cachedMeta?.maxSessionCredits === item.maxCredits
+          ? cachedMeta.tokenPreview
+          : item.tokenPreview;
+      return {
+        sessionId: String(item.sessionId || ''),
+        tokenPreview: String(preview || 'fbm_sess_...'),
+        spentCredits: Number(item.spentCredits) || 0,
+        maxCredits: Number(item.maxCredits) || 0,
+        createdAt: item.createdAt || null,
+        expiresAt: item.expiresAt || null,
+        unexpiring: Boolean(item.unexpiring),
+        ttlSec: Number(item.ttlSec) || 0,
+      };
+    });
+
+    if (normalized.length > 0) {
+      const head = normalized[0];
+      await chrome.storage.session.set({
+        activeSessionMeta: {
+          sessionId: head.sessionId,
+          tokenPreview: head.tokenPreview,
+          maxSessionCredits: head.maxCredits,
+          spent: head.spentCredits,
+          ttlSec: head.ttlSec,
+          unexpiring: head.unexpiring,
+          expiresAt: head.expiresAt,
+          mintedAt: head.createdAt,
+        },
+      });
+    } else {
+      await chrome.storage.session.remove('activeSessionMeta');
+    }
+    return normalized;
+  } catch {
+    return null;
+  }
+}
+
+async function revokeSingleSessionToken(rawSessionId) {
+  const sessionId = String(rawSessionId || '').trim().toLowerCase();
+  if (!/^[a-f0-9]{12,64}$/.test(sessionId)) {
+    return { ok: false, error: 'Invalid session identifier.' };
+  }
+
+  const config = await getConfig();
+  const endpoints = normalizeRelayEndpoints(config.relayUrl);
+  if (!endpoints || !config.adminSecret) {
+    return { ok: false, error: 'Relay URL or Admin Pairing Secret is not configured.' };
+  }
+
+  const resp = await fetch(`${endpoints.httpBase}/v1/sessions/${encodeURIComponent(sessionId)}`, {
+    method: 'DELETE',
+    headers: {
+      Authorization: `Bearer ${config.adminSecret}`,
+    },
+  });
+
+  if (!resp.ok) {
+    return {
+      ok: false,
+      error: `Relay DELETE /v1/sessions/${sessionId} returned HTTP ${resp.status}.`,
+    };
+  }
+
+  await listScopedSessionTokens();
+  await refreshAndPublishTelemetry();
+  return { ok: true, revoked: true, sessionId };
 }
 
 async function revokeScopedSessionTokens() {
@@ -1121,9 +1223,10 @@ if (typeof chrome !== 'undefined' && chrome.runtime) {
           if (type === 'GET_POPUP_STATE') {
             await chrome.alarms.create(HEARTBEAT_ALARM, { periodInMinutes: 0.5 });
             const wsEnsure = await ensureRelayWebSocket();
-            const [config, telemetry, sessionStore] = await Promise.all([
+            const [config, telemetry, liveSessions, sessionStore] = await Promise.all([
               getConfig(),
               refreshAndPublishTelemetry(),
+              listScopedSessionTokens(),
               chrome.storage.session.get([
                 'wsConnectionMeta',
                 'checkpointQueue',
@@ -1137,6 +1240,22 @@ if (typeof chrome !== 'undefined' && chrome.runtime) {
                 : activeSocket?.readyState === WebSocket.CONNECTING
                   ? 'connecting'
                   : wsEnsure.state || sessionStore.wsConnectionMeta?.state || 'disconnected';
+
+            const fallbackSingle = sessionStore.activeSessionMeta
+              ? [
+                  {
+                    sessionId: sessionStore.activeSessionMeta.sessionId || '',
+                    tokenPreview: sessionStore.activeSessionMeta.tokenPreview || 'fbm_sess_...',
+                    spentCredits: sessionStore.activeSessionMeta.spent || 0,
+                    maxCredits: sessionStore.activeSessionMeta.maxSessionCredits || 0,
+                    createdAt: sessionStore.activeSessionMeta.mintedAt || null,
+                    expiresAt: sessionStore.activeSessionMeta.expiresAt || null,
+                    unexpiring: Boolean(sessionStore.activeSessionMeta.unexpiring),
+                    ttlSec: sessionStore.activeSessionMeta.ttlSec || 0,
+                  },
+                ]
+              : [];
+            const activeSessions = liveSessions ?? fallbackSingle;
 
             sendResponse({
               ok: true,
@@ -1152,6 +1271,7 @@ if (typeof chrome !== 'undefined' && chrome.runtime) {
               },
               checkpointQueue: sessionStore.checkpointQueue || [],
               activeSessionMeta: sessionStore.activeSessionMeta || null,
+              activeSessions,
               activeJitter: sessionStore.activeJitter || null,
             });
             return;
@@ -1224,6 +1344,12 @@ if (typeof chrome !== 'undefined' && chrome.runtime) {
               ttlSec: message.ttlSec,
             });
             sendResponse(minted);
+            return;
+          }
+
+          if (type === 'REVOKE_SINGLE_SESSION') {
+            const revoked = await revokeSingleSessionToken(message.sessionId);
+            sendResponse(revoked);
             return;
           }
 

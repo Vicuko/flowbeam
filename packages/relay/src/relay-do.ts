@@ -34,6 +34,7 @@ export interface Env {
 
 type SessionRow = {
   token_hash: string;
+  token_preview?: string;
   account_alias: string;
   max_credits: number;
   spent_credits: number;
@@ -441,6 +442,7 @@ export class FlowBeamRelayDO extends DurableObject<Env> {
     this.ctx.storage.sql.exec(`
       CREATE TABLE IF NOT EXISTS sessions (
         token_hash TEXT PRIMARY KEY,
+        token_preview TEXT NOT NULL DEFAULT '',
         account_alias TEXT NOT NULL,
         max_credits INTEGER NOT NULL,
         spent_credits INTEGER NOT NULL DEFAULT 0,
@@ -500,6 +502,15 @@ export class FlowBeamRelayDO extends DurableObject<Env> {
         fail_count INTEGER NOT NULL DEFAULT 0
       );
     `);
+
+    const cols = this.ctx.storage.sql
+      .exec<{ name: string }>("PRAGMA table_info(sessions)")
+      .toArray();
+    if (!cols.some((c) => c.name === "token_preview")) {
+      this.ctx.storage.sql.exec(
+        "ALTER TABLE sessions ADD COLUMN token_preview TEXT NOT NULL DEFAULT ''"
+      );
+    }
   }
 
   override async fetch(request: Request): Promise<Response> {
@@ -525,12 +536,21 @@ export class FlowBeamRelayDO extends DurableObject<Env> {
         );
       }
 
+      if (request.method === "GET" && pathname === "/v1/sessions") {
+        return await this.handleListSessions(request);
+      }
+
       if (request.method === "POST" && pathname === "/v1/sessions") {
         return await this.handleMintSession(request);
       }
 
       if (request.method === "DELETE" && pathname === "/v1/sessions") {
         return await this.handleRevokeSessions(request);
+      }
+
+      if (request.method === "DELETE" && pathname.startsWith("/v1/sessions/")) {
+        const sessionId = decodeURIComponent(pathname.slice("/v1/sessions/".length)).trim();
+        return await this.handleRevokeSingleSession(request, sessionId);
       }
 
       if (request.method === "GET" && pathname === "/v1/ws") {
@@ -981,14 +1001,17 @@ export class FlowBeamRelayDO extends DurableObject<Env> {
 
     const rawToken = generateSecureToken("fbm_sess", 24);
     const tokenHash = await sha256Hex(rawToken);
+    const sessionId = tokenHash.slice(0, 16);
+    const tokenPreview = `${rawToken.slice(0, 13)}...${rawToken.slice(-4)}`;
     const now = Date.now();
     const expiresAtMs = isUnexpiring ? 0 : now + ttlSec * 1000;
 
     this.ctx.storage.sql.exec(
       `INSERT INTO sessions (
-         token_hash, account_alias, max_credits, spent_credits, created_at_ms, expires_at_ms, revoked
-       ) VALUES (?, ?, ?, 0, ?, ?, 0)`,
+         token_hash, token_preview, account_alias, max_credits, spent_credits, created_at_ms, expires_at_ms, revoked
+       ) VALUES (?, ?, ?, ?, 0, ?, ?, 0)`,
       tokenHash,
+      tokenPreview,
       sanitizedAlias,
       maxSessionCredits,
       now,
@@ -1003,6 +1026,8 @@ export class FlowBeamRelayDO extends DurableObject<Env> {
       request,
       {
         ok: true,
+        sessionId,
+        tokenPreview,
         token: rawToken,
         expiresAt: isUnexpiring ? null : new Date(expiresAtMs).toISOString(),
         ttlSec,
@@ -1011,6 +1036,123 @@ export class FlowBeamRelayDO extends DurableObject<Env> {
         accountAlias: sanitizedAlias,
       },
       201,
+      undefined,
+      this.env
+    );
+  }
+
+  private async handleListSessions(request: Request): Promise<Response> {
+    if (!this.isAdminConfigured()) {
+      return jsonResponse(
+        request,
+        { ok: false, error: "Relay ADMIN_PAIRING_SECRET is not configured." },
+        503,
+        undefined,
+        this.env
+      );
+    }
+
+    if (this.isAuthRateLimited()) {
+      return this.authRateLimitResponse(request);
+    }
+
+    const { authorized } = await this.verifyAdmin(request, false);
+    if (!authorized) {
+      await this.recordAuthFailure();
+      return jsonResponse(request, { ok: false, error: "Unauthorized." }, 401, undefined, this.env);
+    }
+
+    const now = Date.now();
+    const rows = this.ctx.storage.sql
+      .exec<SessionRow>(
+        `SELECT token_hash, token_preview, account_alias, max_credits, spent_credits, created_at_ms, expires_at_ms, revoked
+         FROM sessions
+         WHERE revoked = 0 AND (expires_at_ms = 0 OR expires_at_ms > ?)
+         ORDER BY created_at_ms DESC
+         LIMIT 50`,
+        now
+      )
+      .toArray();
+
+    const sessions = rows.map((row) => {
+      const unexpiring = row.expires_at_ms === 0;
+      const preview =
+        typeof row.token_preview === "string" && row.token_preview.length > 0
+          ? row.token_preview
+          : `fbm_sess_...#${row.token_hash.slice(0, 6)}`;
+      return {
+        sessionId: row.token_hash.slice(0, 16),
+        tokenPreview: preview,
+        accountAlias: row.account_alias,
+        spentCredits: row.spent_credits,
+        maxCredits: row.max_credits,
+        createdAt: new Date(row.created_at_ms).toISOString(),
+        expiresAt: unexpiring ? null : new Date(row.expires_at_ms).toISOString(),
+        unexpiring,
+        ttlSec: unexpiring ? 0 : Math.max(0, Math.floor((row.expires_at_ms - now) / 1000)),
+      };
+    });
+
+    return jsonResponse(
+      request,
+      { ok: true, sessions, count: sessions.length },
+      200,
+      undefined,
+      this.env
+    );
+  }
+
+  private async handleRevokeSingleSession(request: Request, rawSessionId: string): Promise<Response> {
+    if (!this.isAdminConfigured()) {
+      return jsonResponse(
+        request,
+        { ok: false, error: "Relay ADMIN_PAIRING_SECRET is not configured." },
+        503,
+        undefined,
+        this.env
+      );
+    }
+
+    if (this.isAuthRateLimited()) {
+      return this.authRateLimitResponse(request);
+    }
+
+    const { authorized } = await this.verifyAdmin(request, false);
+    if (!authorized) {
+      await this.recordAuthFailure();
+      return jsonResponse(request, { ok: false, error: "Unauthorized." }, 401, undefined, this.env);
+    }
+
+    if (!/^[a-f0-9]{12,64}$/i.test(rawSessionId)) {
+      return jsonResponse(
+        request,
+        { ok: false, error: "Invalid sessionId format." },
+        400,
+        undefined,
+        this.env
+      );
+    }
+
+    const prefix = rawSessionId.toLowerCase();
+    const revokedCount = this.ctx.storage.transactionSync(() => {
+      const matching = this.ctx.storage.sql
+        .exec<{ token_hash: string }>(
+          "SELECT token_hash FROM sessions WHERE substr(token_hash, 1, ?) = ?",
+          prefix.length,
+          prefix
+        )
+        .toArray();
+      for (const m of matching) {
+        this.ctx.storage.sql.exec("DELETE FROM pending_jobs WHERE token_hash = ?", m.token_hash);
+        this.ctx.storage.sql.exec("DELETE FROM sessions WHERE token_hash = ?", m.token_hash);
+      }
+      return matching.length;
+    });
+
+    return jsonResponse(
+      request,
+      { ok: true, revoked: revokedCount > 0, revokedCount, sessionId: prefix },
+      200,
       undefined,
       this.env
     );
