@@ -10,9 +10,11 @@
  */
 
 (() => {
-  if (globalThis.__FLOWBEAM_CONTENT_SCRIPT_LOADED__) {
+  const CONTENT_BUILD = '0.1.2';
+  if (globalThis.__FLOWBEAM_CONTENT_BUILD__ === CONTENT_BUILD) {
     return;
   }
+  globalThis.__FLOWBEAM_CONTENT_BUILD__ = CONTENT_BUILD;
   globalThis.__FLOWBEAM_CONTENT_SCRIPT_LOADED__ = true;
 
   const BATCH_SIZE = 20;
@@ -28,8 +30,28 @@
   let lastOverlayQuotedCredits = null;
   let lastDiscoveredModels = {};
 
-  function sleepMs(ms) {
-    return new Promise((resolve) => setTimeout(resolve, ms));
+  async function sleepMs(ms) {
+    const clamped = Math.max(0, Math.floor(Number(ms) || 0));
+    if (
+      clamped > 0 &&
+      typeof document !== 'undefined' &&
+      document.visibilityState &&
+      document.visibilityState !== 'visible' &&
+      typeof chrome !== 'undefined' &&
+      chrome.runtime &&
+      typeof chrome.runtime.sendMessage === 'function'
+    ) {
+      try {
+        await chrome.runtime.sendMessage({
+          type: 'FLOW_CONTENT_SLEEP',
+          ms: Math.min(5_000, clamped),
+        });
+        return;
+      } catch {
+        // Fallback to local timer in test harnesses or disconnected contexts
+      }
+    }
+    await new Promise((resolve) => setTimeout(resolve, clamped));
   }
 
   function isAllowedFlowMediaUrl(parsedUrl, pageOrigin = globalThis.location.origin) {
@@ -43,11 +65,14 @@
       const host = parsedUrl.hostname.toLowerCase();
       return (
         host === 'flow.google.com' ||
+        host.endsWith('.flow.google.com') ||
         host === 'labs.google' ||
+        host.endsWith('.labs.google') ||
         host === 'flow-content.google' ||
         host.endsWith('.flow-content.google') ||
         host.endsWith('.googleusercontent.com') ||
         host.endsWith('.googleapis.com') ||
+        host.endsWith('.googlevideo.com') ||
         host.endsWith('.ggpht.com') ||
         host.endsWith('.gstatic.com')
       );
@@ -96,7 +121,17 @@
       document.visibilityState &&
       document.visibilityState !== 'visible'
     ) {
-      return new Promise((resolve) => setTimeout(resolve, 0));
+      if (typeof MessageChannel === 'function') {
+        return new Promise((resolve) => {
+          const ch = new MessageChannel();
+          ch.port1.onmessage = () => {
+            ch.port1.close();
+            resolve();
+          };
+          ch.port2.postMessage(null);
+        });
+      }
+      return Promise.resolve();
     }
     return new Promise((resolve) => {
       let settled = false;
@@ -733,6 +768,37 @@
     }
   }
 
+  let lastOverlayActiveModel = '';
+
+  function clickAngularControl(el) {
+    if (!el) return;
+    const btn =
+      el.tagName?.toLowerCase() === 'button'
+        ? el
+        : el.querySelector?.('button') || el;
+    if (typeof btn.click === 'function') {
+      btn.click();
+    } else {
+      triggerRealClick(btn);
+    }
+  }
+
+  function isAngularToggleActive(el) {
+    if (!el) return false;
+    if (
+      el.getAttribute('aria-checked') === 'true' ||
+      el.getAttribute('aria-selected') === 'true' ||
+      el.getAttribute('aria-pressed') === 'true' ||
+      el.classList?.contains('mat-button-toggle-checked') ||
+      el.closest?.('.mat-button-toggle-checked')
+    ) {
+      return true;
+    }
+    return Boolean(
+      el.querySelector?.('[aria-checked="true"], [aria-selected="true"], [aria-pressed="true"]')
+    );
+  }
+
   async function configureAngularSettingsOverlay(intent) {
     const triggerBtn = document.querySelector(
       '.settings-trigger-button, button[aria-label="Settings trigger" i]'
@@ -742,13 +808,24 @@
     }
 
     lastOverlayQuotedCredits = null;
-    triggerRealClick(triggerBtn);
+    lastOverlayActiveModel = '';
+    clickAngularControl(triggerBtn);
+
+    const findSettingsPane = () => {
+      const panes = Array.from(document.querySelectorAll('.cdk-overlay-pane'));
+      return (
+        panes.find((p) =>
+          p.querySelector(
+            '[role="radiogroup"], [role="radio"], [role="tablist"], [role="tab"], mat-button-toggle, button[aria-pressed]'
+          )
+        ) || null
+      );
+    };
 
     let pane = null;
     for (let i = 0; i < 15; i += 1) {
       await sleepMs(80);
-      const panes = Array.from(document.querySelectorAll('.cdk-overlay-pane'));
-      pane = panes.find((p) => p.querySelector('[role="radiogroup"], [role="radio"]')) || null;
+      pane = findSettingsPane();
       if (pane) break;
     }
 
@@ -756,70 +833,99 @@
       return false;
     }
 
-    const clickRadioMatching = async (predicate) => {
-      const radios = Array.from(pane.querySelectorAll('[role="radio"]'));
-      const match = radios.find(predicate);
-      if (match && match.getAttribute('aria-checked') !== 'true') {
-        triggerRealClick(match);
-        await sleepMs(160);
+    const clickToggleMatching = async (predicate) => {
+      const currentPane = findSettingsPane() || pane;
+      const controls = Array.from(
+        currentPane.querySelectorAll(
+          '[role="radio"], [role="tab"], button[aria-pressed], mat-button-toggle'
+        )
+      );
+      const match = controls.find(predicate);
+      if (match && !isAngularToggleActive(match)) {
+        clickAngularControl(match);
+        await sleepMs(220);
       }
     };
 
     // 1. Media type (Video vs Image)
-    await clickRadioMatching((r) => {
+    await clickToggleMatching((r) => {
       const iconTxt = (r.querySelector('mat-icon')?.textContent || '').trim().toLowerCase();
-      const fullTxt = (r.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+      const fullTxt = (r.textContent || r.getAttribute('aria-label') || '')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .toLowerCase();
       if (intent.mediaType === 'video') {
-        return iconTxt === 'videocam' || /\bvideo\b/.test(fullTxt);
+        return iconTxt === 'videocam' || iconTxt === 'movie' || /\bvideos?\b/.test(fullTxt);
       }
-      return iconTxt === 'image' || /\bimage\b/.test(fullTxt);
+      return iconTxt === 'image' || /\bimages?\b/.test(fullTxt);
     });
 
-    // 2. Aspect ratio (e.g., 9:16 -> crop_9_16, 16:9 -> crop_16_9)
+    pane = findSettingsPane() || pane;
+
+    // 2. Aspect ratio (e.g., 9:16 -> crop_9_16 / portrait, 16:9 -> crop_16_9 / landscape)
     if (intent.aspectRatio) {
       const expectedIcon = `crop_${intent.aspectRatio.replace(':', '_')}`;
-      await clickRadioMatching((r) => {
+      await clickToggleMatching((r) => {
         const iconTxt = (r.querySelector('mat-icon')?.textContent || '').trim().toLowerCase();
-        const fullTxt = (r.textContent || '').replace(/\s+/g, ' ').trim();
-        return iconTxt === expectedIcon || fullTxt.includes(intent.aspectRatio);
+        const fullTxt = (r.textContent || r.getAttribute('aria-label') || '')
+          .replace(/\s+/g, ' ')
+          .trim();
+        if (iconTxt === expectedIcon || fullTxt.includes(intent.aspectRatio)) {
+          return true;
+        }
+        if (intent.aspectRatio === '9:16') {
+          return iconTxt === 'crop_portrait' || /\bportrait\b/i.test(fullTxt);
+        }
+        if (intent.aspectRatio === '16:9') {
+          return iconTxt === 'crop_landscape' || /\blandscape\b/i.test(fullTxt);
+        }
+        return false;
       });
     }
 
     // 3. Default output count to x1 so a single generation never silently bills x2/x4
-    await clickRadioMatching((r) => /^\s*x1\s*$/i.test(r.textContent || ''));
+    await clickToggleMatching((r) => /^\s*x?1\s*$/i.test(r.textContent || ''));
+
+    pane = findSettingsPane() || pane;
 
     // 4. Model dropdown inside settings overlay
-    const modelDropdownBtn =
-      pane.querySelector('button[aria-label="Select model family" i]') ||
-      Array.from(pane.querySelectorAll('button')).find((b) => {
+    const findModelDropdownBtn = (rootPane) =>
+      rootPane.querySelector('button[aria-label*="model" i], [role="combobox"][aria-label*="model" i]') ||
+      Array.from(rootPane.querySelectorAll('button, [role="combobox"]')).find((b) => {
         const icons = Array.from(b.querySelectorAll('mat-icon')).map((i) => (i.textContent || '').trim());
-        return icons.includes('arrow_drop_down');
+        return icons.includes('arrow_drop_down') || icons.includes('expand_more');
       });
 
-    if (modelDropdownBtn && intent.model) {
-      const cleanModelLabel = (str) =>
-        String(str || '')
-          .replace(/\b(?:volume_up|arrow_drop_down|check)\b/gi, ' ')
-          .replace(/\s+/g, ' ')
-          .trim()
-          .toLowerCase();
+    let modelDropdownBtn = findModelDropdownBtn(pane);
 
-      const desiredLower = cleanModelLabel(intent.model);
-      const currentLower = cleanModelLabel(modelDropdownBtn.textContent);
+    const cleanModelLabel = (str) =>
+      String(str || '')
+        .replace(/\b(?:volume_up|arrow_drop_down|expand_more|check)\b/gi, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+
+    if (modelDropdownBtn && intent.model) {
+      const desiredLower = cleanModelLabel(intent.model).toLowerCase();
+      const currentLower = cleanModelLabel(modelDropdownBtn.textContent).toLowerCase();
 
       if (currentLower !== desiredLower) {
-        triggerRealClick(modelDropdownBtn);
+        clickAngularControl(modelDropdownBtn);
         await sleepMs(240);
 
         const allPanes = Array.from(document.querySelectorAll('.cdk-overlay-pane'));
-        const menuPane = allPanes[allPanes.length - 1] || pane;
-        const menuItems = Array.from(
-          menuPane.querySelectorAll('[role="menuitem"], [role="menuitemradio"], [role="option"], mat-option')
+        const menuPanes = allPanes.filter((p) => p !== pane);
+        const searchRoots = menuPanes.length > 0 ? [...menuPanes.reverse(), pane] : [pane];
+        const menuItems = searchRoots.flatMap((root) =>
+          Array.from(
+            root.querySelectorAll(
+              '[role="menuitem"], [role="menuitemradio"], [role="option"], mat-option, button.mat-mdc-menu-item'
+            )
+          )
         );
 
         let targetItem = menuItems.find(
           (el) =>
-            cleanModelLabel(el.textContent) === desiredLower &&
+            cleanModelLabel(el.textContent).toLowerCase() === desiredLower &&
             !/deprecated/i.test(el.textContent || '') &&
             el.getAttribute('aria-disabled') !== 'true'
         );
@@ -827,14 +933,14 @@
         if (!targetItem) {
           targetItem = menuItems.find(
             (el) =>
-              cleanModelLabel(el.textContent).includes(desiredLower) &&
+              cleanModelLabel(el.textContent).toLowerCase().includes(desiredLower) &&
               !/deprecated/i.test(el.textContent || '') &&
               el.getAttribute('aria-disabled') !== 'true'
           );
         }
 
         if (targetItem) {
-          triggerRealClick(targetItem);
+          clickAngularControl(targetItem);
           await sleepMs(240);
         } else {
           // Close only the nested model menu via Escape
@@ -848,18 +954,19 @@
 
     // 5. Capture live "Generating will use N credits" quote while settings pane is visible
     await sleepMs(120);
+    pane = findSettingsPane() || pane;
+    modelDropdownBtn = findModelDropdownBtn(pane) || modelDropdownBtn;
+    const activeModelName = modelDropdownBtn
+      ? cleanModelLabel(modelDropdownBtn.textContent)
+      : intent.model || '';
+    lastOverlayActiveModel = activeModelName;
+
     const liveOverlayQuote = scanCreditQuoteFromRoot(pane);
     if (liveOverlayQuote) {
       lastOverlayQuotedCredits = {
         quotedCredits: liveOverlayQuote.quotedCredits,
         source: 'cdk_settings_overlay',
       };
-      const activeModelName = modelDropdownBtn
-        ? String(modelDropdownBtn.textContent || '')
-            .replace(/\b(?:volume_up|arrow_drop_down|check)\b/gi, ' ')
-            .replace(/\s+/g, ' ')
-            .trim()
-        : intent.model || '';
       if (activeModelName) {
         lastDiscoveredModels[activeModelName] = liveOverlayQuote.quotedCredits;
       }
@@ -1097,6 +1204,19 @@
       return { ok: false, code: 'COMPOSER_NOT_FOUND', error: populated.error, status };
     }
 
+    if (
+      intent.mediaType === 'video' &&
+      lastOverlayActiveModel &&
+      /\b(?:nano\s*banana|imagen)\b/i.test(lastOverlayActiveModel)
+    ) {
+      return {
+        ok: false,
+        code: 'VIDEO_MODE_NOT_ACTIVE',
+        error: `Flow composer stayed on image model "${lastOverlayActiveModel}" instead of switching to Video (${intent.model || 'Veo'}).`,
+        status,
+      };
+    }
+
     const refreshedModels = extractLiveModels();
     const quote = readComposerCreditQuote(intent, refreshedModels);
     if (quote.quotedCredits === null) {
@@ -1115,7 +1235,7 @@
       maxCredits: intent.maxCredits,
       withinBudget: quote.quotedCredits <= intent.maxCredits,
       manualModeConfirmed: true,
-      model: intent.model,
+      model: lastOverlayActiveModel || intent.model,
       mediaType: intent.mediaType,
       status: { ...status, modelsLive: refreshedModels },
     };
@@ -1531,7 +1651,12 @@
   }
 
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-    if (!message || message.target !== 'FLOWBEAM_CONTENT') {
+    if (
+      !chrome.runtime?.id ||
+      globalThis.__FLOWBEAM_CONTENT_BUILD__ !== CONTENT_BUILD ||
+      !message ||
+      message.target !== 'FLOWBEAM_CONTENT'
+    ) {
       return false;
     }
 
@@ -1545,40 +1670,41 @@
     }
 
     (async () => {
+      const reply = (payload) => sendResponse({ contentBuild: CONTENT_BUILD, ...payload });
       try {
         const intent = message.intent || {};
         switch (intent.action) {
           case 'flow_status': {
             const status = await scrapeFlowStatus();
-            sendResponse({ ok: true, creditsCharged: 0, status });
+            reply({ ok: true, creditsCharged: 0, status });
             return;
           }
           case 'flow_quote': {
             const res = await handleFlowQuote(intent);
-            sendResponse(res);
+            reply(res);
             return;
           }
           case 'flow_generate': {
             const res = await handleFlowGenerate(intent);
-            sendResponse(res);
+            reply(res);
             return;
           }
           case 'flow_list_assets': {
             const status = await scrapeFlowStatus();
             const assets = status.tabState === 'connected' ? await scrapeAssetCards(intent.limit ?? 20) : [];
-            sendResponse({ ok: true, creditsCharged: 0, assets, count: assets.length, status });
+            reply({ ok: true, creditsCharged: 0, assets, count: assets.length, status });
             return;
           }
           case 'flow_download_asset': {
             const res = await handleFlowDownloadAsset(intent);
-            sendResponse(res);
+            reply(res);
             return;
           }
           default:
-            sendResponse({ ok: false, error: `Unsupported content intent "${intent.action}".` });
+            reply({ ok: false, error: `Unsupported content intent "${intent.action}".` });
         }
       } catch (err) {
-        sendResponse({
+        reply({
           ok: false,
           error: err instanceof Error ? err.message : 'Unexpected content script error.',
         });

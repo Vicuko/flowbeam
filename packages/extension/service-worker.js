@@ -23,7 +23,7 @@ import {
   validateAgentIntent,
 } from './protocol.js';
 
-const SW_BUILD = '0.1.1';
+const SW_BUILD = '0.1.2';
 const HEARTBEAT_ALARM = 'flowbeam-heartbeat';
 const BURST_WINDOW_MS = 10 * 60 * 1_000;
 const CHECKPOINT_TIMEOUT_MS = 120_000;
@@ -329,11 +329,24 @@ async function dispatchToFlowTab(intent) {
   try {
     const response = await chrome.tabs.sendMessage(tab.id, {
       target: 'FLOWBEAM_CONTENT',
+      intent: { action: 'flow_status' },
+    });
+    if (!response || response.contentBuild !== SW_BUILD) {
+      await chrome.scripting.executeScript({
+        target: { tabId: tab.id },
+        files: ['content-script.js'],
+      });
+    }
+    if (intent.action === 'flow_status' && response && response.contentBuild === SW_BUILD) {
+      return response;
+    }
+    const finalResponse = await chrome.tabs.sendMessage(tab.id, {
+      target: 'FLOWBEAM_CONTENT',
       intent,
     });
-    return response || { ok: false, error: 'Empty response from Flow content script.' };
+    return finalResponse || { ok: false, error: 'Empty response from Flow content script.' };
   } catch {
-    // Content script may not be injected yet if tab was opened prior to extension load
+    // Content script may not be injected yet or had its context invalidated on extension reload
     try {
       await chrome.scripting.executeScript({
         target: { tabId: tab.id },
@@ -1224,7 +1237,7 @@ if (typeof chrome !== 'undefined' && chrome.runtime) {
     chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const type = message?.type;
       const expectedRole =
-        type === 'FLOW_CONTENT_TELEMETRY'
+        type === 'FLOW_CONTENT_TELEMETRY' || type === 'FLOW_CONTENT_SLEEP'
           ? 'flow_content'
           : POPUP_MESSAGE_TYPES.has(type)
             ? 'popup'
@@ -1253,6 +1266,13 @@ if (typeof chrome !== 'undefined' && chrome.runtime) {
 
       (async () => {
         try {
+          if (type === 'FLOW_CONTENT_SLEEP') {
+            const delayMs = Math.max(0, Math.min(5_000, Math.floor(Number(message?.ms) || 0)));
+            await new Promise((resolve) => setTimeout(resolve, delayMs));
+            sendResponse({ ok: true });
+            return;
+          }
+
           if (type === 'FLOW_CONTENT_TELEMETRY') {
             await ensureRelayWebSocket();
             const telemetry = await refreshAndPublishTelemetry(message.status || null);

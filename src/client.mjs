@@ -294,7 +294,9 @@ export class FlowBeamClient {
         ? 240_000
         : check.intent.action === 'flow_download_asset'
           ? 120_000
-          : undefined;
+          : check.intent.action === 'flow_quote'
+            ? 90_000
+            : undefined;
     const effectiveTimeoutMs = opts.timeoutMs ?? defaultIntentTimeoutMs;
 
     const response = await this.#requestJson('/v1/intents', {
