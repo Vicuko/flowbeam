@@ -10,7 +10,7 @@
  */
 
 (() => {
-  const CONTENT_BUILD = '0.1.10';
+  const CONTENT_BUILD = '0.1.11';
   if (globalThis.__FLOWBEAM_CONTENT_BUILD__ === CONTENT_BUILD) {
     return;
   }
@@ -1788,7 +1788,33 @@
     );
   }
 
-  async function scrapeAssetCards(limit = 20) {
+  function getFlowGridScrollContainers() {
+    const found = new Set();
+    document
+      .querySelectorAll('.page-container, cdk-virtual-scroll-viewport, [cdkscrollable]')
+      .forEach((el) => {
+        if (el.scrollHeight > (el.clientHeight || 0) + 24) {
+          found.add(el);
+        }
+      });
+    const sampleTile = document.querySelector('flow-grid-tile-container');
+    let cur = sampleTile?.parentElement || null;
+    while (cur && cur !== document.body) {
+      if (cur.scrollHeight > (cur.clientHeight || 0) + 24) {
+        const oy =
+          typeof globalThis.getComputedStyle === 'function'
+            ? globalThis.getComputedStyle(cur).overflowY
+            : 'auto';
+        if (oy === 'auto' || oy === 'scroll' || cur.classList?.contains('page-container')) {
+          found.add(cur);
+        }
+      }
+      cur = cur.parentElement;
+    }
+    return Array.from(found);
+  }
+
+  async function scrapeVisibleAssetCardsOnce(limit = 40, globalAssignedIds = null) {
     const explicitCards = Array.from(
       document.querySelectorAll(
         'flow-grid-tile-container, [data-asset-id], [data-flow-asset-id], [data-media-id], [data-flowbeam-asset-id], article[data-id], [data-testid*="asset-card" i], main figure'
@@ -1812,7 +1838,7 @@
       Math.min(Math.max(1, limit), 100)
     );
 
-    const assignedIds = new Set();
+    const assignedIds = globalAssignedIds || new Set();
     const seenIds = new Set();
     const items = await mapElementsBatched(combinedNodes, (card, nodeIdx) => {
       const isDirectVideo = card.tagName?.toLowerCase() === 'video';
@@ -1916,6 +1942,44 @@
       .map(({ isBusy: _omitted, ...clean }) => clean);
   }
 
+  async function scrapeAssetCards(limit = 20, { sweepVirtualized = true } = {}) {
+    const scrollers = sweepVirtualized ? getFlowGridScrollContainers() : [];
+    if (scrollers.length === 0) {
+      return scrapeVisibleAssetCardsOnce(limit);
+    }
+
+    const mergedById = new Map();
+    const globalAssigned = new Set();
+    const primary = scrollers[0];
+    const maxScroll = Math.max(0, primary.scrollHeight - (primary.clientHeight || 600));
+    const step = Math.max(320, Math.floor((primary.clientHeight || 600) * 0.65));
+
+    // Sweep top -> bottom in chronological order, leaving scroll anchored at bottom (where new tiles append)
+    const positions = [];
+    for (let pos = 0; pos < maxScroll; pos += step) {
+      positions.push(pos);
+    }
+    positions.push(maxScroll);
+
+    for (const pos of positions) {
+      primary.scrollTop = pos;
+      primary.dispatchEvent(new Event('scroll', { bubbles: true }));
+      await sleepMs(90);
+      await nextAnimationFrame();
+      const batch = await scrapeVisibleAssetCardsOnce(100, globalAssigned);
+      for (const item of batch) {
+        if (!mergedById.has(item.assetId)) {
+          mergedById.set(item.assetId, item);
+        }
+      }
+    }
+
+    const all = Array.from(mergedById.values());
+    const cap = Math.min(Math.max(1, limit), 100);
+    // Return newest (bottom-most) items up to cap so recent generations are never truncated
+    return all.length > cap ? all.slice(all.length - cap) : all;
+  }
+
   async function handleFlowGenerate(intent) {
     const quoteRes = await handleFlowQuote(intent);
     if (!quoteRes.ok) {
@@ -1933,13 +1997,9 @@
       };
     }
 
-    // Scroll Flow grid container to top so newly rendered tiles mount inside the virtualized viewport
-    document.querySelectorAll('.page-container').forEach((el) => {
-      el.scrollTop = 0;
-    });
-    await nextAnimationFrame();
-
-    const beforeAssets = await scrapeAssetCards(60);
+    // Sweep full virtualized grid once so all pre-existing tiles (top to bottom) are recorded in knownIds,
+    // leaving the scroll container anchored at the bottom where Google Flow appends newly generated tiles.
+    const beforeAssets = await scrapeAssetCards(100, { sweepVirtualized: true });
     const knownIds = new Set(beforeAssets.map((a) => a.assetId));
     const existingErrorCount = document.querySelectorAll('flow-grid-tile-container flow-error-tile').length;
     const creditsBefore = quoteRes.status.flowCredits.remaining;
@@ -1965,8 +2025,10 @@
     // Poll cleanly for completion, error tile, challenge, or 403 error banner (up to 190s)
     const deadline = Date.now() + 190_000;
     let candidateSettlingId = '';
+    let tickCount = 0;
     while (Date.now() < deadline) {
       await sleepMs(2_000);
+      tickCount += 1;
 
       if (detectChallengeInDom()) {
         const pausedStatus = await scrapeFlowStatus();
@@ -1991,6 +2053,15 @@
         };
       }
 
+      // Keep virtualized scroll container anchored at bottom (where Flow appends new tiles),
+      // and do a full top-to-bottom sweep every 5th tick in case layout order is reversed.
+      const scrollers = getFlowGridScrollContainers();
+      for (const sc of scrollers) {
+        sc.scrollTop = sc.scrollHeight;
+        sc.dispatchEvent(new Event('scroll', { bubbles: true }));
+      }
+      await nextAnimationFrame();
+
       const errorTiles = document.querySelectorAll('flow-grid-tile-container flow-error-tile');
       if (errorTiles.length > existingErrorCount) {
         const topErr = errorTiles[0];
@@ -2012,7 +2083,9 @@
         };
       }
 
-      const currentAssets = await scrapeAssetCards(40);
+      const currentAssets = await scrapeAssetCards(100, {
+        sweepVirtualized: tickCount % 5 === 0,
+      });
       const created = currentAssets.find(
         (a) =>
           !knownIds.has(a.assetId) &&
@@ -2157,6 +2230,31 @@
     return capturedUrl;
   }
 
+  function findMountedCardByAssetId(assetId) {
+    const allCards = document.querySelectorAll(
+      'flow-grid-tile-container, [data-asset-id], [data-flow-asset-id], [data-media-id], [data-flowbeam-asset-id], article[data-id], [data-testid*="asset-card" i], main figure, main video, video'
+    );
+    for (const card of allCards) {
+      const nestedMediaId =
+        card.querySelector?.('[data-media-id]')?.getAttribute('data-media-id') || '';
+      const candidates = [
+        card.getAttribute('data-asset-id'),
+        card.getAttribute('data-flow-asset-id'),
+        card.getAttribute('data-media-id'),
+        nestedMediaId,
+        card.getAttribute('data-flowbeam-asset-id'),
+        card.getAttribute('data-id'),
+        card.id,
+      ]
+        .filter(Boolean)
+        .map((v) => String(v).replace(/[^A-Za-z0-9_-]/g, ''));
+      if (candidates.includes(assetId)) {
+        return card;
+      }
+    }
+    return null;
+  }
+
   async function handleFlowDownloadAsset(intent) {
     const exportTier = intent.exportTier || '1080p_upscaled';
     if (exportTier === '4k_upscaled_paid' && intent.allowPaid4k !== true) {
@@ -2177,31 +2275,36 @@
       };
     }
 
-    // Ensure tiles are stamped with deterministic data-flowbeam-asset-id
-    await scrapeAssetCards(80);
+    // Search current viewport first, then sweep virtualized scroll container (bottom -> top) until target tile mounts
+    await scrapeVisibleAssetCardsOnce(100);
     await nextAnimationFrame();
+    let targetCard = findMountedCardByAssetId(intent.assetId);
 
-    const allCards = document.querySelectorAll(
-      'flow-grid-tile-container, [data-asset-id], [data-flow-asset-id], [data-media-id], [data-flowbeam-asset-id], article[data-id], [data-testid*="asset-card" i], main figure, main video, video'
-    );
-    let targetCard = null;
-    for (const card of allCards) {
-      const nestedMediaId =
-        card.querySelector?.('[data-media-id]')?.getAttribute('data-media-id') || '';
-      const candidates = [
-        card.getAttribute('data-asset-id'),
-        card.getAttribute('data-flow-asset-id'),
-        card.getAttribute('data-media-id'),
-        nestedMediaId,
-        card.getAttribute('data-flowbeam-asset-id'),
-        card.getAttribute('data-id'),
-        card.id,
-      ]
-        .filter(Boolean)
-        .map((v) => String(v).replace(/[^A-Za-z0-9_-]/g, ''));
-      if (candidates.includes(intent.assetId)) {
-        targetCard = card;
-        break;
+    if (!targetCard) {
+      const scrollers = getFlowGridScrollContainers();
+      const globalAssigned = new Set();
+      for (const sc of scrollers) {
+        const maxScroll = Math.max(0, sc.scrollHeight - (sc.clientHeight || 600));
+        const step = Math.max(320, Math.floor((sc.clientHeight || 600) * 0.65));
+        for (let pos = maxScroll; pos >= 0; pos -= step) {
+          sc.scrollTop = pos;
+          sc.dispatchEvent(new Event('scroll', { bubbles: true }));
+          await sleepMs(100);
+          await nextAnimationFrame();
+          await scrapeVisibleAssetCardsOnce(100, globalAssigned);
+          targetCard = findMountedCardByAssetId(intent.assetId);
+          if (targetCard) break;
+          if (pos === 0) break;
+        }
+        if (!targetCard && maxScroll > 0) {
+          sc.scrollTop = 0;
+          sc.dispatchEvent(new Event('scroll', { bubbles: true }));
+          await sleepMs(100);
+          await nextAnimationFrame();
+          await scrapeVisibleAssetCardsOnce(100, globalAssigned);
+          targetCard = findMountedCardByAssetId(intent.assetId);
+        }
+        if (targetCard) break;
       }
     }
 
