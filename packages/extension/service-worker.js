@@ -23,7 +23,7 @@ import {
   validateAgentIntent,
 } from './protocol.js';
 
-const SW_BUILD = '0.1.8';
+const SW_BUILD = '0.1.9';
 const HEARTBEAT_ALARM = 'flowbeam-heartbeat';
 const BURST_WINDOW_MS = 10 * 60 * 1_000;
 const CHECKPOINT_TIMEOUT_MS = 120_000;
@@ -1378,11 +1378,124 @@ if (typeof chrome !== 'undefined' && chrome.runtime) {
     });
   }
 
+function executeProseMirrorMainWorldOp(op, rawText) {
+  const text = String(rawText ?? '');
+  const candidates = Array.from(
+    document.querySelectorAll('.ProseMirror[contenteditable="true"], [contenteditable="true"][role="textbox"]')
+  );
+  const editorEl =
+    candidates.find((el) => !el.closest('flow-agent-panel') && el.offsetWidth > 20 && el.offsetHeight > 10) ||
+    candidates[0] ||
+    null;
+  if (!editorEl) {
+    return { ok: false, reason: 'no_editor_element' };
+  }
+
+  // Locate ProseMirror's EditorView reference on editorEl or any descendant ViewDesc
+  let view = editorEl.pmViewDesc?.view || null;
+  if (!view) {
+    const walk = [editorEl, ...Array.from(editorEl.querySelectorAll('*'))];
+    for (const node of walk) {
+      if (node.pmViewDesc?.view) {
+        view = node.pmViewDesc.view;
+        break;
+      }
+    }
+  }
+  if (!view || !view.state || typeof view.dispatch !== 'function') {
+    return { ok: false, reason: 'no_pm_view' };
+  }
+
+  try {
+    if (typeof view.focus === 'function') {
+      view.focus();
+    } else if (typeof editorEl.focus === 'function') {
+      editorEl.focus();
+    }
+    const { state } = view;
+    const TextSelectionCtor = state.selection?.constructor;
+
+    if (op === 'trigger_slash') {
+      // Clear document content cleanly to an empty paragraph, position cursor at pos 1, and trigger '/'
+      let tr = state.tr;
+      if (state.doc.content.size > 2) {
+        tr = tr.delete(1, state.doc.content.size - 1);
+      }
+      if (TextSelectionCtor?.create) {
+        try {
+          tr = tr.setSelection(TextSelectionCtor.create(tr.doc, 1));
+        } catch {
+          // keep default selection
+        }
+      }
+      view.dispatch(tr);
+
+      const slashText = text || '/';
+      let handled = false;
+      if (typeof view.someProp === 'function') {
+        handled = Boolean(
+          view.someProp('handleTextInput', (fn) => fn(view, 1, 1, slashText))
+        );
+      }
+      if (!handled) {
+        const st2 = view.state;
+        let tr2 = st2.tr.insertText(slashText, 1, 1);
+        if (TextSelectionCtor?.create) {
+          try {
+            tr2 = tr2.setSelection(TextSelectionCtor.create(tr2.doc, 1 + slashText.length));
+          } catch {
+            // keep default selection
+          }
+        }
+        view.dispatch(tr2);
+      }
+      return { ok: true, docText: view.state.doc.textContent };
+    }
+
+    if (op === 'set_prompt') {
+      // Preserve any leading non-text inline command chip node inside the first block
+      const firstBlock = state.doc.firstChild;
+      let insertStart = 1;
+      if (firstBlock && firstBlock.childCount > 0) {
+        let posCursor = 1;
+        for (let i = 0; i < firstBlock.childCount; i += 1) {
+          const child = firstBlock.child(i);
+          if (!child.isText) {
+            posCursor += child.nodeSize;
+            insertStart = posCursor;
+          } else {
+            break;
+          }
+        }
+      }
+      const deleteEnd = Math.max(insertStart, state.doc.content.size - 1);
+      const paddedText = insertStart > 1 && text && !text.startsWith(' ') ? ` ${text}` : text;
+      let tr = state.tr.insertText(paddedText, insertStart, deleteEnd);
+      if (TextSelectionCtor?.create) {
+        try {
+          const endPos = Math.min(tr.doc.content.size - 1, insertStart + paddedText.length);
+          tr = tr.setSelection(TextSelectionCtor.create(tr.doc, endPos));
+        } catch {
+          // keep default selection
+        }
+      }
+      view.dispatch(tr);
+      return { ok: true, insertStart, docTextLen: view.state.doc.textContent.length };
+    }
+
+    return { ok: false, reason: 'unknown_op' };
+  } catch (err) {
+    return { ok: false, reason: err instanceof Error ? err.message : 'pm_exception' };
+  }
+}
+
   if (chrome.runtime.onMessage) {
     chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const type = message?.type;
       const expectedRole =
-        type === 'FLOW_CONTENT_TELEMETRY' || type === 'FLOW_CONTENT_SLEEP'
+        type === 'FLOW_CONTENT_TELEMETRY' ||
+        type === 'FLOW_CONTENT_SLEEP' ||
+        type === 'FLOW_PROSEMIRROR_OP'
           ? 'flow_content'
           : POPUP_MESSAGE_TYPES.has(type)
             ? 'popup'
@@ -1415,6 +1528,24 @@ if (typeof chrome !== 'undefined' && chrome.runtime) {
             const delayMs = Math.max(0, Math.min(5_000, Math.floor(Number(message?.ms) || 0)));
             await new Promise((resolve) => setTimeout(resolve, delayMs));
             sendResponse({ ok: true });
+            return;
+          }
+
+          if (type === 'FLOW_PROSEMIRROR_OP') {
+            const tabId = sender?.tab?.id;
+            const op = message?.op === 'trigger_slash' ? 'trigger_slash' : 'set_prompt';
+            const text = String(message?.text ?? '').slice(0, 4500);
+            if (!tabId || !chrome.scripting?.executeScript) {
+              sendResponse({ ok: false, reason: 'scripting_unavailable' });
+              return;
+            }
+            const results = await chrome.scripting.executeScript({
+              target: { tabId },
+              world: 'MAIN',
+              func: executeProseMirrorMainWorldOp,
+              args: [op, text],
+            });
+            sendResponse(results?.[0]?.result || { ok: false, reason: 'empty_result' });
             return;
           }
 

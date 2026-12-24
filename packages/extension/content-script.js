@@ -10,7 +10,7 @@
  */
 
 (() => {
-  const CONTENT_BUILD = '0.1.8';
+  const CONTENT_BUILD = '0.1.9';
   if (globalThis.__FLOWBEAM_CONTENT_BUILD__ === CONTENT_BUILD) {
     return;
   }
@@ -1145,7 +1145,37 @@
     return Boolean(findComposerInput());
   }
 
+  function callProseMirrorBridge(op, text = '') {
+    if (typeof chrome === 'undefined' || !chrome.runtime?.sendMessage) {
+      return Promise.resolve({ ok: false, reason: 'no_runtime' });
+    }
+    return new Promise((resolve) => {
+      try {
+        chrome.runtime.sendMessage({ type: 'FLOW_PROSEMIRROR_OP', op, text }, (resp) => {
+          if (chrome.runtime.lastError) {
+            resolve({ ok: false, reason: chrome.runtime.lastError.message });
+            return;
+          }
+          resolve(resp || { ok: false, reason: 'no_response' });
+        });
+      } catch {
+        resolve({ ok: false, reason: 'send_exception' });
+      }
+    });
+  }
+
   async function closeDockedAgentPanelIfOpen() {
+    // Dismiss any "OK, got it" / "Entendido" floating onboarding popover that intercepts clicks
+    const gotItBtn = Array.from(document.querySelectorAll('button')).find((b) =>
+      /^(?:ok,?\s*got\s*it|got\s*it|entendido)$/i.test(
+        (b.textContent || b.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim()
+      )
+    );
+    if (gotItBtn) {
+      clickAngularControl(gotItBtn);
+      await sleepMs(180);
+    }
+
     const closeSelectors = [
       'flow-agent-panel .agent-panel-header button[aria-label*="Close" i]',
       'flow-agent-panel .agent-panel-header button[aria-label*="Cerrar" i]',
@@ -1401,25 +1431,25 @@
         const input = findComposerInput();
         if (!input) return false;
 
-        triggerRealClick(input);
-        input.focus();
-        setEditableText(input, '');
-        await sleepMs(100);
+        const typed = attempt === 0 ? '/' : `/${command}`;
+        const pmSlash = await callProseMirrorBridge('trigger_slash', typed);
 
-        const targetEl = input.querySelector?.('p') || input;
-        const typed = attempt === 0 ? '/' : attempt === 1 ? `/${command}` : `/${command} `;
-        targetEl.dispatchEvent(
-          new KeyboardEvent('keydown', { key: '/', code: 'Slash', keyCode: 191, which: 191, bubbles: true, cancelable: true })
-        );
-        targetEl.dispatchEvent(
-          new KeyboardEvent('keypress', { key: '/', code: 'Slash', keyCode: 47, which: 47, bubbles: true, cancelable: true })
-        );
-        setEditableText(input, typed);
-        targetEl.dispatchEvent(
-          new KeyboardEvent('keyup', { key: '/', code: 'Slash', keyCode: 191, which: 191, bubbles: true, cancelable: true })
-        );
+        if (!pmSlash?.ok) {
+          triggerRealClick(input);
+          input.focus();
+          setEditableText(input, '');
+          await sleepMs(100);
+          const targetEl = input.querySelector?.('p') || input;
+          targetEl.dispatchEvent(
+            new KeyboardEvent('keydown', { key: '/', code: 'Slash', keyCode: 191, which: 191, bubbles: true, cancelable: true })
+          );
+          setEditableText(input, typed);
+          targetEl.dispatchEvent(
+            new KeyboardEvent('keyup', { key: '/', code: 'Slash', keyCode: 191, which: 191, bubbles: true, cancelable: true })
+          );
+        }
 
-        for (let t = 0; t < 14 && !cmdOption; t += 1) {
+        for (let t = 0; t < 15 && !cmdOption; t += 1) {
           await sleepMs(120);
           if (hasActiveDirectCommandChip(command)) return true;
           cmdOption = findSlashMenuOption();
@@ -1440,7 +1470,7 @@
         );
       }
 
-      for (let t = 0; t < 10; t += 1) {
+      for (let t = 0; t < 12; t += 1) {
         await sleepMs(120);
         if (hasActiveDirectCommandChip(command)) {
           await sleepMs(180);
@@ -1475,11 +1505,11 @@
       const visibleBtns = Array.from(document.querySelectorAll('button'))
         .map((b) => (b.getAttribute('aria-label') || b.textContent || '').replace(/\s+/g, ' ').trim())
         .filter((s) => s.length > 0 && s.length < 40)
-        .slice(0, 12)
+        .slice(0, 18)
         .join(' | ');
       return {
         ok: false,
-        error: `Direct /${intent.mediaType === 'image' ? 'image' : 'video'} mode is not active (onProject=${onProject}, settingsBtn=${hasSettings}, agentPanel=${hasAgentPanel},focused=${document.hasFocus()}, buttons=[${visibleBtns}]). Type /video once in the Flow prompt box or keep a Flow project open.`,
+        error: `Direct /${intent.mediaType === 'image' ? 'image' : 'video'} mode is not active (onProject=${onProject}, settingsBtn=${hasSettings}, agentPanel=${hasAgentPanel}, focused=${document.hasFocus()}, buttons=[${visibleBtns}]). Type /video once in the Flow prompt box or keep a Flow project open.`,
       };
     }
 
@@ -1547,48 +1577,38 @@
       input.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: intent.prompt }));
       input.dispatchEvent(new Event('change', { bubbles: true }));
     } else {
-      triggerRealClick(input);
-      input.focus();
-      let insertedViaExecCommand = false;
-      try {
-        const selection = globalThis.getSelection?.();
-        if (selection) {
-          const range = document.createRange();
-          range.selectNodeContents(input);
-          selection.removeAllRanges();
-          selection.addRange(range);
-        }
-        if (typeof document.execCommand === 'function') {
-          insertedViaExecCommand = document.execCommand('insertText', false, intent.prompt);
-        }
-      } catch {
-        insertedViaExecCommand = false;
-      }
-
+      // 1. Primary path: dispatch real ProseMirror EditorView transaction in MAIN world (preserves .direct-command-chip even when unfocused!)
+      const pmSet = await callProseMirrorBridge('set_prompt', intent.prompt);
       const probePrefix = intent.prompt.slice(0, 20).trim();
-      if (!insertedViaExecCommand || !(input.textContent || '').includes(probePrefix)) {
-        if (input.classList?.contains('ProseMirror') || input.querySelector?.('p')) {
-          const para = document.createElement('p');
-          para.textContent = intent.prompt;
-          input.replaceChildren(para);
+      if (!pmSet?.ok || !(input.textContent || '').includes(probePrefix)) {
+        triggerRealClick(input);
+        input.focus();
+        const chipInside = input.querySelector?.('.direct-command-chip');
+        if (chipInside) {
+          // Never call input.replaceChildren() when .direct-command-chip lives inside ProseMirror!
+          let chipRoot = chipInside;
+          while (
+            chipRoot.parentElement &&
+            chipRoot.parentElement !== input &&
+            chipRoot.parentElement.tagName?.toLowerCase() !== 'p'
+          ) {
+            chipRoot = chipRoot.parentElement;
+          }
+          while (chipRoot.nextSibling) {
+            chipRoot.nextSibling.remove();
+          }
+          chipRoot.parentNode.appendChild(document.createTextNode(` ${intent.prompt}`));
+          input.dispatchEvent(
+            new InputEvent('input', {
+              bubbles: true,
+              composed: true,
+              inputType: 'insertText',
+              data: intent.prompt,
+            })
+          );
         } else {
-          input.textContent = intent.prompt;
+          setEditableText(input, intent.prompt);
         }
-        input.dispatchEvent(
-          new InputEvent('beforeinput', {
-            bubbles: true,
-            cancelable: true,
-            inputType: 'insertText',
-            data: intent.prompt,
-          })
-        );
-        input.dispatchEvent(
-          new InputEvent('input', {
-            bubbles: true,
-            inputType: 'insertText',
-            data: intent.prompt,
-          })
-        );
       }
     }
 
