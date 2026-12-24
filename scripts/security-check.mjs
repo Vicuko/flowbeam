@@ -184,13 +184,19 @@ export function runSecurityCheck(rootDir = REPO_ROOT) {
         findings.push(`[packages/extension/manifest.json] Forbidden sensitive permission "${forbiddenPerm}".`);
       }
     }
+    const allowedHostPerms = new Set([
+      'https://flow.google.com/*',
+      'https://storage.googleapis.com/*',
+      'https://*.googleusercontent.com/*',
+      'https://*.googlevideo.com/*',
+    ]);
     const hostPerms = manifest.host_permissions || [];
     for (const hp of hostPerms) {
       if (hp === '<all_urls>' || hp === '*://*/*' || hp === 'https://*/*' || hp === 'http://*/*') {
         findings.push(`[packages/extension/manifest.json] Broad host_permission "${hp}" is prohibited.`);
       }
-      if (hp !== 'https://flow.google.com/*') {
-        findings.push(`[packages/extension/manifest.json] Unexpected host_permission "${hp}" (must ONLY be "https://flow.google.com/*").`);
+      if (!allowedHostPerms.has(hp)) {
+        findings.push(`[packages/extension/manifest.json] Unexpected host_permission "${hp}".`);
       }
     }
     if (manifest.icons) {

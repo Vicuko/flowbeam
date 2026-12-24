@@ -39,10 +39,10 @@ FlowBeam partitions execution across three explicit trust zones:
 - Verifies **full-stream SHA-256 digests** on `PUT /v1/assets/:assetId` (rejecting `x-flowbeam-sha256` mismatches with HTTP `422` and deleting uploaded chunks). Ephemeral media blobs (`50 MB` max) are isolated per Durable Object instance, streamed without unbounded text buffering, and purged automatically on expiration via Durable Object `alarm()`.
 
 ### 3. Local Chrome MV3 Extension (`High-Trust Browser Boundary`)
-- Scoped strictly to `"host_permissions": ["https://flow.google.com/*"]`.
+- Scoped strictly to `"host_permissions": ["https://flow.google.com/*", "https://storage.googleapis.com/*", "https://*.googleusercontent.com/*", "https://*.googlevideo.com/*"]` (with content scripts injected exclusively into `https://flow.google.com/*`).
 - Initiates an **outbound-only** TLS 1.3 WebSocket (`wss://`) to `/v1/ws` using HMAC-SHA256 replay-guarded subprotocol tickets (`mintWsHmacSubprotocol`) and sends `Authorization: Bearer` only on `POST /v1/sessions` and `PUT /v1/assets/:assetId`; opens **zero** inbound ports and never requires `--remote-debugging-port`.
 - Enforces **intra-extension sender privilege isolation**: `service-worker.js` exports `isTrustedExtensionSender()` separating `'popup'` (`!sender.tab`, `popup/` URL, matching extension ID) from `'flow_content'` (`https://flow.google.com/` tab, matching extension ID) and rejecting others with `FORBIDDEN_SENDER`; `content-script.js` accepts messages only when `sender.id === chrome.runtime.id && !sender.tab`.
-- Enforces a **strict Google media host SSRF allowlist** (`isAllowedFlowMediaUrl`: same-origin `blob:` or HTTPS on `flow.google.com`, `*.googleusercontent.com`, `*.googleapis.com`, `*.ggpht.com`, `*.gstatic.com`, rejecting others with `UNSAFE_MEDIA_ORIGIN`), validates post-redirect `resp.url`, and caps exports at `MAX_EXPORT_BYTES` (`50 MB`, `ASSET_TOO_LARGE`).
+- Enforces a **strict Google media host SSRF allowlist** (`isAllowedFlowMediaUrl`: same-origin `blob:` or HTTPS on `flow.google.com`, `*.googleusercontent.com`, `*.googleapis.com`, `*.googlevideo.com`, `*.ggpht.com`, `*.gstatic.com`, rejecting others with `UNSAFE_MEDIA_ORIGIN`), validates post-redirect `resp.url`, and caps exports at `MAX_EXPORT_BYTES` (`50 MB`, `ASSET_TOO_LARGE`).
 - Enforces strict Manifest V3 Content Security Policy (zero inline `<script>` tags, zero inline `on*=` event handlers, zero `eval()` or `new Function()`).
 
 ---
@@ -53,7 +53,7 @@ FlowBeam partitions execution across three explicit trust zones:
 | :--- | :---: | :--- |
 | **Google Cookies (`SID`, `HSID`, `__Secure-*`)** | **NEVER** | `cookies` permission omitted from `manifest.json`; `document.cookie` & `chrome.cookies` blocked by `npm run security:check`. |
 | **DBSC Hardware-Bound Session Keys** | **NEVER** | Managed natively inside Chrome's network stack on the local workstation. |
-| **`accounts.google.com` Auth Origin** | **NEVER** | `host_permissions` restricted exclusively to `https://flow.google.com/*`; `accounts.google.com` references blocked in code. |
+| **`accounts.google.com` Auth Origin** | **NEVER** | `host_permissions` restricted exclusively to `flow.google.com` and cookie-isolated Google media CDNs; `accounts.google.com` references blocked in code. |
 | **`localStorage` / `IndexedDB` / Browsing History** | **NEVER** | Extension reads only Flow UI status/asset DOM nodes; `history`, `bookmarks`, `topSites`, and `<all_urls>` are prohibited. |
 | **Raw Google Account Email Address** | **NEVER** | `sanitizeAccountTelemetry()` strips any email-like string (e.g. `creator@example.com` -> `ACCT-CRE`) before leaving Chrome. |
 | **Arbitrary JS / Selectors (`eval`, `xpath`, `url`)** | **NEVER** | `validateAgentIntent()` rejects `script`, `eval`, `code`, `selector`, `xpath`, `cookies`, and `url` keys at both client and Relay. |

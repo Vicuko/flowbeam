@@ -41,7 +41,12 @@ describe('FlowBeam MV3 Extension, Cloudflare SQLite DO Relay & Cross-Doc Securit
         [...(manifest.permissions || [])].sort(),
         ['alarms', 'scripting', 'storage', 'tabs']
       );
-      assert.deepEqual(manifest.host_permissions, ['https://flow.google.com/*']);
+      assert.deepEqual(manifest.host_permissions, [
+        'https://flow.google.com/*',
+        'https://storage.googleapis.com/*',
+        'https://*.googleusercontent.com/*',
+        'https://*.googlevideo.com/*',
+      ]);
       assert.equal(manifest.optional_permissions, undefined);
       assert.equal(manifest.background?.service_worker, 'service-worker.js');
       assert.equal(manifest.background?.type, 'module');

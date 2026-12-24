@@ -23,7 +23,7 @@ import {
   validateAgentIntent,
 } from './protocol.js';
 
-const SW_BUILD = '0.1.4';
+const SW_BUILD = '0.1.5';
 const HEARTBEAT_ALARM = 'flowbeam-heartbeat';
 const BURST_WINDOW_MS = 10 * 60 * 1_000;
 const CHECKPOINT_TIMEOUT_MS = 120_000;
@@ -477,20 +477,35 @@ function base64ToUint8Array(base64) {
   return bytes;
 }
 
-function isAllowedGoogleMediaCdnUrl(rawUrl) {
+const MAX_DEFERRED_ASSET_BYTES = 50 * 1024 * 1024;
+
+function isFlowOriginHost(host) {
+  return (
+    host === 'flow.google.com' ||
+    host.endsWith('.flow.google.com') ||
+    host === 'labs.google' ||
+    host.endsWith('.labs.google')
+  );
+}
+
+function isAllowedGoogleMediaCdnHost(host) {
+  return (
+    host === 'storage.googleapis.com' ||
+    host.endsWith('.googleusercontent.com') ||
+    host.endsWith('.googlevideo.com') ||
+    host.endsWith('.ggpht.com') ||
+    host.endsWith('.gstatic.com') ||
+    host === 'flow-content.google' ||
+    host.endsWith('.flow-content.google')
+  );
+}
+
+function isAllowedDeferredMediaUrl(rawUrl) {
   try {
     const parsed = new URL(rawUrl);
     if (parsed.protocol !== 'https:') return false;
     const host = parsed.hostname.toLowerCase();
-    return (
-      host === 'storage.googleapis.com' ||
-      host.endsWith('.googleusercontent.com') ||
-      host.endsWith('.googlevideo.com') ||
-      host.endsWith('.ggpht.com') ||
-      host.endsWith('.gstatic.com') ||
-      host === 'flow-content.google' ||
-      host.endsWith('.flow-content.google')
-    );
+    return isFlowOriginHost(host) || isAllowedGoogleMediaCdnHost(host);
   } catch {
     return false;
   }
@@ -506,16 +521,35 @@ async function uploadAssetBlobToRelay(assetId, contentType, sha256, base64Data, 
   const uploadUrl = `${endpoints.httpBase}/v1/assets/${encodeURIComponent(assetId)}`;
 
   if (deferredMediaUrl) {
-    if (!isAllowedGoogleMediaCdnUrl(deferredMediaUrl)) {
-      return { ok: false, error: 'Deferred media URL is outside allowlisted Google media CDNs.' };
+    if (!isAllowedDeferredMediaUrl(deferredMediaUrl)) {
+      return { ok: false, error: 'Deferred media URL is outside allowlisted Google Flow media hosts.' };
     }
 
-    // Tier 2: Try uncredentialed fetch inside Service Worker (exempt from page connect-src CSP)
+    const initialHost = new URL(deferredMediaUrl).hostname.toLowerCase();
+    const isFlowHost = isFlowOriginHost(initialHost);
+    let swFailureDetail = '';
+
+    // Tier 2: Fetch inside Service Worker (exempt from page connect-src CSP; follows /asb/ 302 -> CDN)
     try {
-      const mediaResp = await fetch(deferredMediaUrl, { credentials: 'omit' });
+      const mediaResp = await fetch(deferredMediaUrl, {
+        credentials: isFlowHost ? 'include' : 'omit',
+        redirect: 'follow',
+      });
+      if (mediaResp.url && !isAllowedDeferredMediaUrl(mediaResp.url)) {
+        await mediaResp.body?.cancel?.().catch(() => {});
+        return { ok: false, error: 'Post-redirect media URL is outside allowlisted Google Flow media hosts.' };
+      }
       if (mediaResp.ok) {
+        const declaredLen = Number(mediaResp.headers.get('content-length') || '0');
+        if (Number.isFinite(declaredLen) && declaredLen > MAX_DEFERRED_ASSET_BYTES) {
+          await mediaResp.body?.cancel?.().catch(() => {});
+          return { ok: false, error: `Asset exceeds 50 MB export cap (${declaredLen} bytes).` };
+        }
         const mediaType = mediaResp.headers.get('content-type') || 'video/mp4';
         const buf = await mediaResp.arrayBuffer();
+        if (buf.byteLength > MAX_DEFERRED_ASSET_BYTES) {
+          return { ok: false, error: `Asset exceeds 50 MB export cap (${buf.byteLength} bytes).` };
+        }
         const digestBuf = await crypto.subtle.digest('SHA-256', buf);
         const computedSha = Array.from(new Uint8Array(digestBuf), (b) =>
           b.toString(16).padStart(2, '0')
@@ -541,11 +575,25 @@ async function uploadAssetBlobToRelay(assetId, contentType, sha256, base64Data, 
           sha256: computedSha,
         };
       }
-    } catch {
-      // Fall through to Tier 3 when signed GCS bucket omits Access-Control-Allow-Origin
+      let finalHost = initialHost;
+      try {
+        if (mediaResp.url) finalHost = new URL(mediaResp.url).hostname.toLowerCase();
+      } catch {
+        // ignore URL parse error
+      }
+      swFailureDetail = `HTTP ${mediaResp.status} from ${finalHost}`;
+    } catch (swErr) {
+      swFailureDetail = swErr instanceof Error ? swErr.message : 'network error';
     }
 
-    // Tier 3: Relay ingests the pre-signed Google media CDN URL directly over HTTPS (zero cookies)
+    if (isFlowHost) {
+      return {
+        ok: false,
+        error: `Service worker media stream fetch failed (${swFailureDetail}). Reload FlowBeam at chrome://extensions so updated media CDN host permissions take effect.`,
+      };
+    }
+
+    // Tier 3: Relay ingests a pre-signed Google media CDN URL directly over HTTPS (zero cookies)
     const relayFetchResp = await fetch(uploadUrl, {
       method: 'PUT',
       headers: {

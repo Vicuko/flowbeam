@@ -67,7 +67,10 @@ English
 | `alarms` | permissions | Runs a lightweight 30-second heartbeat alarm so the Manifest V3 background service worker keeps the outbound WebSocket connection (`/v1/ws`) to the user's self-hosted relay alive and refreshes Flow credit telemetry cleanly. |
 | `tabs` | permissions | Locates the user's open `https://flow.google.com/*` tab so typed status, credit-quote, generation, and asset-export messages are routed solely to the active Google Flow workspace tab. |
 | `scripting` | permissions | Injects the bundled `content-script.js` into an already-open `https://flow.google.com/*` tab right after installation or update so the user does not have to manually reload their active Google Flow project. |
-| `https://flow.google.com/*` | host_permissions | Reads visible Flow credit balances, model credit quotes, and user-requested media exports on `https://flow.google.com/*`, and submits user-authorized prompts in the Flow composer without requesting access to any other domain. |
+| `https://flow.google.com/*` | host_permissions | Reads visible Flow credit balances, model credit quotes, and user-requested media exports on `https://flow.google.com/*`, and submits user-authorized prompts in the Flow composer. |
+| `https://storage.googleapis.com/*` | host_permissions | Follows `https://flow.google.com/asb/*` 302 redirects to pre-signed Google Cloud Storage MP4/image blobs when the user explicitly requests a media export (`flow_download_asset`). |
+| `https://*.googleusercontent.com/*` | host_permissions | Downloads user-requested Flow output assets hosted on Google's cookie-isolated media CDN without exposing Google Account login cookies. |
+| `https://*.googlevideo.com/*` | host_permissions | Streams user-requested Flow video exports redirected to Google's video delivery CDN during explicit `flow_download_asset` requests. |
 
 ## Self-Hosted Relay Endpoints & Environment Reference
 

@@ -10,7 +10,7 @@
  */
 
 (() => {
-  const CONTENT_BUILD = '0.1.4';
+  const CONTENT_BUILD = '0.1.5';
   if (globalThis.__FLOWBEAM_CONTENT_BUILD__ === CONTENT_BUILD) {
     return;
   }
@@ -2057,7 +2057,7 @@
           : 'omit';
       resp = await fetch(parsedUrl.href, { credentials: credMode });
     } catch (fetchErr) {
-      if (parsedUrl.protocol === 'https:' && parsedUrl.origin !== globalThis.location.origin) {
+      if (parsedUrl.protocol === 'https:') {
         return {
           ok: true,
           deferredMediaUrl: parsedUrl.href,

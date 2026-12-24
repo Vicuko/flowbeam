@@ -73,9 +73,18 @@ export function validateExtensionPackage(extDir = EXT_DIR) {
     }
   }
 
+  const allowedHostPerms = new Set([
+    'https://flow.google.com/*',
+    'https://storage.googleapis.com/*',
+    'https://*.googleusercontent.com/*',
+    'https://*.googlevideo.com/*',
+  ]);
   const hostPerms = manifest.host_permissions || [];
-  if (hostPerms.length !== 1 || hostPerms[0] !== 'https://flow.google.com/*') {
-    errors.push('host_permissions must contain ONLY ["https://flow.google.com/*"].');
+  if (
+    !hostPerms.includes('https://flow.google.com/*') ||
+    hostPerms.some((hp) => !allowedHostPerms.has(hp))
+  ) {
+    errors.push('host_permissions must contain https://flow.google.com/* and only allowlisted Google media CDN hosts.');
   }
 
   // Verify referenced files
