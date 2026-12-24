@@ -23,7 +23,7 @@ import {
   validateAgentIntent,
 } from './protocol.js';
 
-const SW_BUILD = '0.1.17';
+const SW_BUILD = '0.1.18';
 const HEARTBEAT_ALARM = 'flowbeam-heartbeat';
 const BURST_WINDOW_MS = 10 * 60 * 1_000;
 const CHECKPOINT_TIMEOUT_MS = 120_000;
@@ -1751,6 +1751,15 @@ function executeProseMirrorMainWorldOp(op, rawText) {
             data: outStr,
           })
         );
+        editorEl.dispatchEvent(
+          new KeyboardEvent('keyup', {
+            key: ' ',
+            code: 'Space',
+            bubbles: true,
+            composed: true,
+          })
+        );
+        editorEl.dispatchEvent(new Event('change', { bubbles: true }));
         return {
           ok: true,
           method: 'main_paste',
@@ -1837,6 +1846,141 @@ function executeProseMirrorMainWorldOp(op, rawText) {
       docTextLen: (editorEl.textContent || '').length,
     };
   };
+
+  const collectSubmitButtonCandidates = () => {
+    const submitExcluded =
+      'flow-chat-feed, flow-chat-request-bubble, flow-chat-media-gallery, flow-video-tile, flow-image-tile, flow-collection-tile, flow-grid-tile-container, flow-agent-centric-nav-rail, flow-agent-session-nav-list, flow-agent-panel, flow-banner, flow-retention-optin-banner, header, nav, .cdk-overlay-pane, .direct-command-chip';
+    const explicitBtns = Array.from(
+      document.querySelectorAll(
+        'button[data-flow-generate], button[data-testid*="generate" i], button.generate-icon-button, button[aria-label="Start generation" i], button[aria-label*="Iniciar generaci" i], button[aria-label="Create" i], button[aria-label^="Create " i], button[aria-label^="Generate" i]'
+      )
+    );
+    let compBox = editorEl;
+    for (let d = 0; d < 7 && compBox?.parentElement; d += 1) {
+      const next = compBox.parentElement;
+      if (next.querySelector?.('flow-chat-feed, flow-video-tile, flow-grid-tile-container')) break;
+      compBox = next;
+    }
+    const compBtns = compBox ? Array.from(compBox.querySelectorAll('button')) : [];
+    const merged = Array.from(new Set([...compBtns, ...explicitBtns]));
+    return merged.map((btn) => {
+      const r = typeof btn.getBoundingClientRect === 'function'
+        ? btn.getBoundingClientRect()
+        : { top: 0, left: 0, width: 0, height: 0 };
+      const icons = Array.from(btn.querySelectorAll('mat-icon'))
+        .map((i) => (i.textContent || '').trim().toLowerCase())
+        .join(',');
+      const label = (btn.getAttribute('aria-label') || btn.textContent || '')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 36);
+      const isDisabled =
+        Boolean(btn.disabled) ||
+        btn.getAttribute('aria-disabled') === 'true' ||
+        Boolean(btn.classList?.contains('mat-mdc-button-disabled'));
+      const inExcluded = Boolean(btn.closest?.(submitExcluded));
+      const isSubmitMatch =
+        !inExcluded &&
+        !btn.classList?.contains('settings-trigger-button') &&
+        (/^(?:start\s+generation|iniciar\s+generaci|generate|generar|create|crear)/i.test(label) ||
+          btn.classList?.contains('generate-icon-button') ||
+          /\b(?:arrow_forward|arrow_upward|send|north)\b/.test(icons));
+      return {
+        btn,
+        label,
+        icons,
+        isDisabled,
+        inExcluded,
+        isSubmitMatch,
+        classes: String(btn.className || '').slice(0, 72),
+        rect: [Math.round(r.top), Math.round(r.left), Math.round(r.width), Math.round(r.height)],
+      };
+    });
+  };
+
+  if (op === 'inspect_composer') {
+    const ancestors = [];
+    let cur = editorEl;
+    for (let i = 0; i < 7 && cur && cur !== document.body; i += 1) {
+      const r = typeof cur.getBoundingClientRect === 'function'
+        ? cur.getBoundingClientRect()
+        : { width: 0, height: 0 };
+      const cls = String(cur.className || '')
+        .trim()
+        .split(/\s+/)
+        .slice(0, 2)
+        .join('.');
+      ancestors.push(
+        `${cur.tagName.toLowerCase()}${cls ? `.${cls}` : ''}(${Math.round(r.width)}x${Math.round(r.height)})`
+      );
+      cur = cur.parentElement;
+    }
+    const btnInfos = collectSubmitButtonCandidates().map(({ btn: _b, ...meta }) => meta);
+    const banner = document.querySelector('flow-retention-optin-banner, flow-banner');
+    const bannerHeight = banner ? Math.round(banner.getBoundingClientRect?.()?.height || banner.offsetHeight || 0) : 0;
+    const bannerButtons =
+      banner && bannerHeight > 4
+        ? Array.from(banner.querySelectorAll('button')).map((b) =>
+            (b.getAttribute('aria-label') || b.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 32)
+          )
+        : [];
+    return {
+      ok: true,
+      hasPmView: Boolean(view),
+      ancestors,
+      buttons: btnInfos.slice(0, 14),
+      bannerHeight,
+      bannerButtons,
+      bubblesCount: document.querySelectorAll('flow-chat-request-bubble').length,
+      galleriesCount: document.querySelectorAll('flow-chat-media-gallery').length,
+    };
+  }
+
+  if (op === 'submit_composer') {
+    const usable = collectSubmitButtonCandidates()
+      .filter((c) => c.isSubmitMatch && !c.isDisabled && c.rect[2] >= 12 && c.rect[3] >= 12)
+      .sort((a, b) => b.rect[0] - a.rect[0]);
+    const chosen = usable[0] || collectSubmitButtonCandidates().find((c) => c.isSubmitMatch && !c.isDisabled);
+    if (!chosen) {
+      return {
+        ok: false,
+        reason: 'no_enabled_submit_btn',
+        candidates: collectSubmitButtonCandidates()
+          .filter((c) => c.isSubmitMatch)
+          .map(({ btn: _b, ...m }) => m),
+      };
+    }
+    const target = chosen.btn;
+    const cx = chosen.rect[1] + Math.max(4, Math.floor(chosen.rect[2] / 2));
+    const cy = chosen.rect[0] + Math.max(4, Math.floor(chosen.rect[3] / 2));
+    const evInit = {
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+      clientX: cx,
+      clientY: cy,
+      button: 0,
+      buttons: 1,
+    };
+    if (typeof PointerEvent === 'function') {
+      target.dispatchEvent(new PointerEvent('pointerdown', { ...evInit, pointerId: 1, isPrimary: true }));
+    }
+    target.dispatchEvent(new MouseEvent('mousedown', evInit));
+    if (typeof PointerEvent === 'function') {
+      target.dispatchEvent(
+        new PointerEvent('pointerup', { ...evInit, buttons: 0, pointerId: 1, isPrimary: true })
+      );
+    }
+    target.dispatchEvent(new MouseEvent('mouseup', { ...evInit, buttons: 0 }));
+    target.click();
+    return {
+      ok: true,
+      clickedLabel: chosen.label,
+      icons: chosen.icons,
+      rect: chosen.rect,
+      classes: chosen.classes,
+    };
+  }
 
   try {
     if (!view) {
@@ -2057,12 +2201,14 @@ function executeProseMirrorMainWorldOp(op, rawText) {
 
           if (type === 'FLOW_PROSEMIRROR_OP') {
             const tabId = sender?.tab?.id;
-            const op =
-              message?.op === 'trigger_slash'
-                ? 'trigger_slash'
-                : message?.op === 'confirm_slash'
-                  ? 'confirm_slash'
-                  : 'set_prompt';
+            const allowedOps = new Set([
+              'trigger_slash',
+              'confirm_slash',
+              'set_prompt',
+              'submit_composer',
+              'inspect_composer',
+            ]);
+            const op = allowedOps.has(message?.op) ? message.op : 'set_prompt';
             const text = String(message?.text ?? '').slice(0, 4500);
             if (!tabId || !chrome.scripting?.executeScript) {
               sendResponse({ ok: false, reason: 'scripting_unavailable' });

@@ -10,7 +10,7 @@
  */
 
 (() => {
-  const CONTENT_BUILD = '0.1.17';
+  const CONTENT_BUILD = '0.1.18';
   if (globalThis.__FLOWBEAM_CONTENT_BUILD__ === CONTENT_BUILD) {
     return;
   }
@@ -1585,25 +1585,26 @@
     let depth = 0;
     const maxHeightPx =
       typeof globalThis.innerHeight === 'number' && globalThis.innerHeight > 400
-        ? Math.min(380, Math.floor(globalThis.innerHeight * 0.48))
-        : 380;
+        ? Math.min(420, Math.floor(globalThis.innerHeight * 0.5))
+        : 420;
 
     while (
       current &&
       current !== document.body &&
       current !== document.documentElement &&
-      depth < 4
+      depth < 8
     ) {
       const tag = current.tagName?.toLowerCase() || '';
       if (
         tag === 'main' ||
         tag === 'app-root' ||
         tag === 'cdk-virtual-scroll-viewport' ||
+        tag === 'flow-agent-chat-page' ||
         tag.includes('project-page') ||
         tag.includes('project-view') ||
         current.classList?.contains('page-container') ||
         current.querySelector?.(
-          '.page-container, cdk-virtual-scroll-viewport, [cdkscrollable], flow-grid-tile-container, flow-video-tile, flow-image-tile, flow-collection-tile, [data-testid*="asset-card" i], article[data-id], main figure'
+          'flow-chat-feed, flow-chat-request-bubble, flow-chat-media-gallery, flow-agent-centric-nav-rail, .page-container, cdk-virtual-scroll-viewport, [cdkscrollable], flow-grid-tile-container, flow-video-tile, flow-image-tile, flow-collection-tile, [data-testid*="asset-card" i], article[data-id], main figure'
         )
       ) {
         break;
@@ -2583,6 +2584,7 @@
     const activeDirectChip = readChipLabelWithoutIcons(findActiveDirectCommandChip()) || 'none';
     const liveInput = findComposerInput();
     const liveSubmitBtn = findGenerateButton();
+    const mainWorld = await callProseMirrorBridge('inspect_composer', '');
 
     return {
       ok: true,
@@ -2603,6 +2605,7 @@
               .trim()
               .slice(0, 32)
           : 'none',
+        mainWorld,
       },
       model: lastOverlayActiveModel || intent.model,
       mediaType: intent.mediaType,
@@ -2624,11 +2627,18 @@
       'button[data-flow-generate], button[data-testid*="generate" i], button.generate-icon-button, button[aria-label="Start generation" i], button[aria-label*="Iniciar generaci" i], button[aria-label="Create" i], button[aria-label^="Create " i], button[aria-label^="Generate" i]';
     const composerRoot = findComposerContainer();
     const isExcludedSubmitContext = (btn) => {
-      if (!btn || btn.disabled || btn.getAttribute('aria-disabled') === 'true') return true;
+      if (
+        !btn ||
+        btn.disabled ||
+        btn.getAttribute('aria-disabled') === 'true' ||
+        btn.classList?.contains('mat-mdc-button-disabled')
+      ) {
+        return true;
+      }
       if (btn.classList?.contains('settings-trigger-button')) return true;
       if (
         btn.closest?.(
-          'flow-video-tile, flow-image-tile, flow-collection-tile, flow-grid-tile-container, flow-agent-panel, flow-agent-centric-nav-rail, flow-agent-session-nav-list, flow-banner, flow-retention-optin-banner, header, nav, .cdk-overlay-pane, .direct-command-chip'
+          'flow-chat-feed, flow-chat-request-bubble, flow-chat-media-gallery, flow-video-tile, flow-image-tile, flow-collection-tile, flow-grid-tile-container, flow-agent-panel, flow-agent-centric-nav-rail, flow-agent-session-nav-list, flow-banner, flow-retention-optin-banner, header, nav, .cdk-overlay-pane, .direct-command-chip'
         )
       ) {
         return true;
@@ -2636,6 +2646,17 @@
       const parentTag = btn.parentElement?.tagName?.toLowerCase() || '';
       if (isFlowCustomTileTag(parentTag)) return true;
       return false;
+    };
+
+    const pickBottomMostVisible = (list) => {
+      const visible = list.filter((b) => isElementVisibleInViewport(b, 12, 12));
+      const pool = visible.length > 0 ? visible : list;
+      if (pool.length === 0) return null;
+      return pool.sort((a, b) => {
+        const ra = typeof a.getBoundingClientRect === 'function' ? a.getBoundingClientRect().top : 0;
+        const rb = typeof b.getBoundingClientRect === 'function' ? b.getBoundingClientRect().top : 0;
+        return rb - ra;
+      })[0];
     };
 
     const matchesSubmitButton = (btn, insideComposer) => {
@@ -2682,13 +2703,14 @@
     };
 
     if (composerRoot && typeof composerRoot.querySelectorAll === 'function') {
-      const composerExplicit = Array.from(composerRoot.querySelectorAll(explicitSelector)).find(
-        (btn) => !isExcludedSubmitContext(btn)
+      const composerExplicit = pickBottomMostVisible(
+        Array.from(composerRoot.querySelectorAll(explicitSelector)).filter(
+          (btn) => !isExcludedSubmitContext(btn)
+        )
       );
       if (composerExplicit) return composerExplicit;
 
       const composerButtons = Array.from(composerRoot.querySelectorAll('button, [role="button"]'));
-      // Prefer right-most matching action button inside the composer bar
       for (let idx = composerButtons.length - 1; idx >= 0; idx -= 1) {
         if (matchesSubmitButton(composerButtons[idx], true)) {
           return composerButtons[idx];
@@ -2696,20 +2718,19 @@
       }
     }
 
-    const explicitGlobal = Array.from(document.querySelectorAll(explicitSelector)).find(
-      (btn) => !isExcludedSubmitContext(btn)
+    const explicitGlobal = pickBottomMostVisible(
+      Array.from(document.querySelectorAll(explicitSelector)).filter(
+        (btn) => !isExcludedSubmitContext(btn)
+      )
     );
     if (explicitGlobal) {
       return explicitGlobal;
     }
 
-    const buttons = document.querySelectorAll('main button, form button, button');
-    for (const btn of buttons) {
-      if (matchesSubmitButton(btn, false)) {
-        return btn;
-      }
-    }
-    return null;
+    const allMatches = Array.from(document.querySelectorAll('main button, form button, button')).filter(
+      (btn) => matchesSubmitButton(btn, false)
+    );
+    return pickBottomMostVisible(allMatches);
   }
 
   function normalizeMediaSeedUrl(rawSrc) {
@@ -3184,7 +3205,7 @@
       };
     }
 
-    const clickedBtnDiag = (
+    let clickedBtnDiag = (
       generateBtn.getAttribute('aria-label') ||
       generateBtn.textContent ||
       'unnamed_btn'
@@ -3192,10 +3213,16 @@
       .replace(/\s+/g, ' ')
       .trim()
       .slice(0, 28);
-    clickAngularControl(generateBtn);
+
+    const mwSubmit = await callProseMirrorBridge('submit_composer', '');
+    if (mwSubmit?.ok) {
+      clickedBtnDiag = `mw:${mwSubmit.clickedLabel}@${(mwSubmit.rect || []).join(',')}`;
+    } else {
+      clickAngularControl(generateBtn);
+    }
 
     // Verify prompt submission: if prompt text is still sitting in ProseMirror after 850ms,
-    // retry with full pointer/mouse click sequence and MAIN-world ProseMirror Enter keydown.
+    // retry with isolated-world click sequence and MAIN-world ProseMirror Enter keydown.
     if (promptProbe.length >= 6) {
       await sleepMs(850);
       await nextAnimationFrame();

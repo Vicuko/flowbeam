@@ -41,7 +41,7 @@ SUPPORT & DISCLAIMER
 Open-source repository, documentation, and issue tracker: https://github.com/Vicuko/flowbeam/issues
 FlowBeam is an independent open-source project and is not affiliated with, sponsored by, or endorsed by Google LLC.
 
-Version 0.1.17 — Added Closure-resilient deep `EditorView` discovery + MAIN-world `ClipboardEvent('paste')` prompt injection for unfocused background tabs on `<flow-agent-chat-page>`, scoped direct-command chips outside historical `<flow-chat-request-bubble>` entries, and added `<flow-chat-media-gallery>` image tile detection.
+Version 0.1.18 — Added MAIN-world Zone.js submit button dispatch (`submit_composer`) targeting the bottom-most visible composer `Start generation` control outside `<flow-chat-feed>`, `.mat-mdc-button-disabled` exclusion, and full outer composer bar climbing (`depth < 8`).
 
 **Category** [REQUIRED]
 Developer Tools
@@ -143,7 +143,8 @@ https://github.com/Vicuko/flowbeam
 
 | Version | Date | Changes | Status |
 |---------|------|---------|--------|
-| `0.1.17` | 2026-12-24 | Added Closure-resilient deep `EditorView` inspection plus MAIN-world `ClipboardEvent('paste')` / `beforeinput` prompt insertion for unfocused background tabs when `pmViewDesc` is minified, scoped `.direct-command-chip` lookup outside `<flow-chat-feed>` request bubbles, and recognized `<flow-chat-media-gallery>` media outputs. | Ready to Package |
+| `0.1.18` | 2026-12-24 | Dispatch composer prompt submission in MAIN world (`submit_composer`) on the bottom-most visible `Start generation` control outside `<flow-chat-feed>`, exclude `.mat-mdc-button-disabled` interactive disabled buttons, and allow `findComposerContainer()` to climb up to `depth < 8` outside `<flow-chat-feed>` so outer composer toolbar actions are always reachable. | Ready to Package |
+| `0.1.17` | 2026-12-24 | Added Closure-resilient deep `EditorView` inspection plus MAIN-world `ClipboardEvent('paste')` / `beforeinput` prompt insertion for unfocused background tabs when `pmViewDesc` is minified, scoped `.direct-command-chip` lookup outside `<flow-chat-feed>` request bubbles, and recognized `<flow-chat-media-gallery>` media outputs. | Superseded |
 | `0.1.16` | 2026-12-24 | Filter `executeProseMirrorMainWorldOp` strictly to elements owning a live ProseMirror `EditorView` (preventing `<flow-editable-text>` nav-rail title inputs in document order from causing `no_pm_view` fallback), exclude `<flow-agent-session-thumbnail>` sidebar history images from canvas asset scraping, and exclude Agent sparkle icons from submit button matching. | Superseded |
 | `0.1.15` | 2026-12-24 | Discover virtualized scroll containers directly from `<flow-video-tile>` and custom `<flow-*>` canvas tiles when `<flow-grid-tile-container>` is absent (`grid=0`), scope Generate button lookup inside the composer with ProseMirror `InputEvent` + `Enter` submit confirmation, and support shadow-DOM / `srcset` / `data:image` keyframe cards. | Superseded |
 | `0.1.14` | 2026-12-24 | Bound `findComposerContainer()` strictly to the prompt bar on Angular `<app-root>` layouts and detect `<flow-image-tile>`, `<flow-collection-tile>`, CSS background-image tiles, and `/asb/` image cards during `0`-credit `Nano Banana` static keyframe generation. | Superseded |
