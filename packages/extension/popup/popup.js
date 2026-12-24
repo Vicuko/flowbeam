@@ -152,7 +152,7 @@ document.addEventListener(
 // FlowBeam Popup State & Controls
 // ============================================================================
 
-const POPUP_BUILD = '0.1.11';
+const POPUP_BUILD = '0.1.12';
 
 const els = {
   swUpdateBanner: document.getElementById('sw-update-banner'),
@@ -164,6 +164,9 @@ const els = {
   metricAiCredits: document.getElementById('metric-ai-credits'),
   metricDaily: document.getElementById('metric-daily'),
   metricHealth: document.getElementById('metric-health'),
+  tabPinBar: document.getElementById('tab-pin-bar'),
+  tabPinLabel: document.getElementById('tab-pin-label'),
+  pinActiveTabBtn: document.getElementById('pin-active-tab-btn'),
   circuitBanner: document.getElementById('circuit-banner'),
   circuitReason: document.getElementById('circuit-reason'),
   resetCircuitBtn: document.getElementById('reset-circuit-btn'),
@@ -442,6 +445,7 @@ function renderPopupState(state) {
     swBuild,
     config,
     telemetry,
+    tabPin,
     wsConnectionMeta,
     checkpointQueue,
     activeSessionMeta,
@@ -493,6 +497,24 @@ function renderPopupState(state) {
   const strikes = telemetry?.health?.strikes403 ?? 0;
   const strikesMax = telemetry?.health?.maxStrikes403 ?? 2;
   els.metricHealth.textContent = `${burst}/${burstMax} · ${strikes}/${strikesMax}`;
+
+  if (els.tabPinBar && els.tabPinLabel) {
+    const flowCount = Number(tabPin?.flowTabCount) || 0;
+    const pinnedId = tabPin?.pinnedTabId;
+    if (flowCount > 1 && typeof pinnedId === 'number') {
+      const kind = tabPin.pinnedIsProject ? 'Project Tab' : 'Flow Tab';
+      els.tabPinLabel.textContent = `Pinned: ${kind} #${pinnedId} (${flowCount} Flow tabs)`;
+      els.tabPinBar.hidden = false;
+      if (els.pinActiveTabBtn) {
+        els.pinActiveTabBtn.hidden = !(
+          typeof tabPin.activeFlowTabId === 'number' && tabPin.activeFlowTabId !== pinnedId
+        );
+      }
+    } else {
+      els.tabPinBar.hidden = true;
+      if (els.pinActiveTabBtn) els.pinActiveTabBtn.hidden = true;
+    }
+  }
 
   if (tabState === 'circuit_open' || tabState === 'captcha_paused') {
     els.circuitBanner.hidden = false;
@@ -577,6 +599,23 @@ function showTelemetryFeedback(message, tone = 'ok') {
     els.telemetryFeedback.textContent = '';
   }, 4_500);
 }
+
+els.pinActiveTabBtn?.addEventListener('click', async () => {
+  els.pinActiveTabBtn.disabled = true;
+  els.pinActiveTabBtn.textContent = 'Pinning…';
+  try {
+    const res = await chrome.runtime.sendMessage({ type: 'PIN_ACTIVE_FLOW_TAB' });
+    await loadState();
+    if (res?.ok) {
+      showTelemetryFeedback(`Pinned Flow Tab #${res.pinnedTabId}.`, 'ok');
+    } else {
+      showTelemetryFeedback(res?.error || 'Could not pin active Flow tab.', 'warn');
+    }
+  } finally {
+    els.pinActiveTabBtn.disabled = false;
+    els.pinActiveTabBtn.textContent = 'Pin Active Tab';
+  }
+});
 
 els.resetCircuitBtn.addEventListener('click', async () => {
   els.resetCircuitBtn.disabled = true;

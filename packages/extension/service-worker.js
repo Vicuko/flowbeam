@@ -23,7 +23,7 @@ import {
   validateAgentIntent,
 } from './protocol.js';
 
-const SW_BUILD = '0.1.11';
+const SW_BUILD = '0.1.12';
 const HEARTBEAT_ALARM = 'flowbeam-heartbeat';
 const BURST_WINDOW_MS = 10 * 60 * 1_000;
 const CHECKPOINT_TIMEOUT_MS = 120_000;
@@ -37,6 +37,7 @@ const POPUP_MESSAGE_TYPES = new Set([
   'REVOKE_SESSION_TOKENS',
   'RESOLVE_CHECKPOINT',
   'RESET_CIRCUIT_BREAKER',
+  'PIN_ACTIVE_FLOW_TAB',
 ]);
 
 const DEFAULT_CONFIG = Object.freeze({
@@ -307,17 +308,157 @@ async function updateBadgeForState(telemetry, checkpointCount = 0) {
   }
 }
 
-async function findActiveFlowTab() {
-  const tabs = await chrome.tabs.query({ url: FLOW_ORIGIN_PATTERN });
-  if (!tabs || tabs.length === 0) {
-    return null;
-  }
-  const activeTab = tabs.find((t) => t.active) || tabs[0];
-  return activeTab || null;
+export function isFlowProjectUrl(rawUrl) {
+  return (
+    typeof rawUrl === 'string' &&
+    /^https:\/\/flow\.google\.com\/(?:[^?#]*\/)?project\/[A-Za-z0-9_-]+/i.test(rawUrl)
+  );
 }
 
-async function dispatchToFlowTab(intent) {
-  const tab = await findActiveFlowTab();
+/**
+ * Selects and pins a target Google Flow tab across multi-tab browser sessions:
+ *  - Keeps `pinnedTabId` whenever that tab still exists on `https://flow.google.com/*`
+ *    (and either is already on a `/project/<id>` canvas or no `/project/<id>` tab is open),
+ *    ignoring focus changes to newly opened Flow tabs.
+ *  - Otherwise prefers open `/project/<id>` canvas tabs over the Flow home screen,
+ *    using `tab.active` strictly as a tiebreaker when establishing a new pin.
+ */
+export function selectStickyFlowTab(tabs, pinnedTabId = null) {
+  const validTabs = Array.isArray(tabs)
+    ? tabs.filter(
+        (t) =>
+          t &&
+          typeof t.id === 'number' &&
+          (typeof t.url !== 'string' ||
+            t.url === '' ||
+            t.url.startsWith('https://flow.google.com/'))
+      )
+    : [];
+  if (validTabs.length === 0) {
+    return { tab: null, nextPinnedTabId: null };
+  }
+
+  const projectTabs = validTabs.filter((t) => isFlowProjectUrl(t.url));
+  const pinnedTab =
+    typeof pinnedTabId === 'number' ? validTabs.find((t) => t.id === pinnedTabId) || null : null;
+
+  if (pinnedTab && (isFlowProjectUrl(pinnedTab.url) || projectTabs.length === 0)) {
+    return { tab: pinnedTab, nextPinnedTabId: pinnedTab.id };
+  }
+
+  const pool = projectTabs.length > 0 ? projectTabs : validTabs;
+  const chosen = pool.find((t) => t.active) || pool[0];
+  return { tab: chosen, nextPinnedTabId: chosen.id };
+}
+
+async function resolveTargetFlowTab({ autoCreateBackgroundTab = false } = {}) {
+  const [tabs, sessionObj] = await Promise.all([
+    chrome.tabs.query({ url: FLOW_ORIGIN_PATTERN }),
+    chrome.storage.session.get(['pinnedFlowTabId', 'pinnedFlowProjectUrl']),
+  ]);
+  const prevPinnedId =
+    typeof sessionObj.pinnedFlowTabId === 'number' ? sessionObj.pinnedFlowTabId : null;
+  const { tab, nextPinnedTabId } = selectStickyFlowTab(tabs, prevPinnedId);
+
+  if (nextPinnedTabId === null) {
+    if (prevPinnedId !== null) {
+      await chrome.storage.session.remove('pinnedFlowTabId');
+    }
+    if (autoCreateBackgroundTab && typeof chrome.tabs?.create === 'function') {
+      const targetUrl =
+        isFlowProjectUrl(sessionObj.pinnedFlowProjectUrl)
+          ? sessionObj.pinnedFlowProjectUrl
+          : 'https://flow.google.com/fx/tools/flow';
+      try {
+        const created = await chrome.tabs.create({ url: targetUrl, active: false });
+        if (created && typeof created.id === 'number') {
+          await chrome.storage.session.set({ pinnedFlowTabId: created.id });
+          const waitUntil = Date.now() + 12_000;
+          let latest = created;
+          while (Date.now() < waitUntil) {
+            await new Promise((r) => setTimeout(r, 400));
+            try {
+              latest = await chrome.tabs.get(created.id);
+              if (latest?.status === 'complete') break;
+            } catch {
+              break;
+            }
+          }
+          await new Promise((r) => setTimeout(r, 600));
+          return latest;
+        }
+      } catch {
+        // Fall through to offline error if browser window is closed
+      }
+    }
+    return null;
+  }
+
+  const updates = {};
+  if (nextPinnedTabId !== prevPinnedId) {
+    updates.pinnedFlowTabId = nextPinnedTabId;
+  }
+  if (tab?.url && isFlowProjectUrl(tab.url) && tab.url !== sessionObj.pinnedFlowProjectUrl) {
+    updates.pinnedFlowProjectUrl = tab.url;
+  }
+  if (Object.keys(updates).length > 0) {
+    await chrome.storage.session.set(updates);
+  }
+  return tab;
+}
+
+async function getFlowTabPinSummary() {
+  const [tabs, sessionObj] = await Promise.all([
+    chrome.tabs.query({ url: FLOW_ORIGIN_PATTERN }),
+    chrome.storage.session.get('pinnedFlowTabId'),
+  ]);
+  const validTabs = Array.isArray(tabs) ? tabs.filter((t) => t && typeof t.id === 'number') : [];
+  const prevPinnedId =
+    typeof sessionObj.pinnedFlowTabId === 'number' ? sessionObj.pinnedFlowTabId : null;
+  const { tab: pinnedTab, nextPinnedTabId } = selectStickyFlowTab(validTabs, prevPinnedId);
+
+  if (nextPinnedTabId !== prevPinnedId) {
+    if (nextPinnedTabId === null) {
+      await chrome.storage.session.remove('pinnedFlowTabId');
+    } else {
+      await chrome.storage.session.set({ pinnedFlowTabId: nextPinnedTabId });
+    }
+  }
+
+  const activeFlowTab = validTabs.find((t) => t.active) || null;
+  return {
+    pinnedTabId: pinnedTab?.id ?? null,
+    pinnedIsProject: Boolean(pinnedTab && isFlowProjectUrl(pinnedTab.url)),
+    flowTabCount: validTabs.length,
+    activeFlowTabId: activeFlowTab?.id ?? null,
+  };
+}
+
+async function pinActiveFlowTab() {
+  const tabs = await chrome.tabs.query({ url: FLOW_ORIGIN_PATTERN });
+  const validTabs = Array.isArray(tabs) ? tabs.filter((t) => t && typeof t.id === 'number') : [];
+  if (validTabs.length === 0) {
+    await chrome.storage.session.remove('pinnedFlowTabId');
+    return { ok: false, error: 'No open https://flow.google.com/ tab found.' };
+  }
+  const chosen =
+    validTabs.find((t) => t.active) ||
+    validTabs.find((t) => isFlowProjectUrl(t.url)) ||
+    validTabs[0];
+  const updates = { pinnedFlowTabId: chosen.id };
+  if (chosen.url && isFlowProjectUrl(chosen.url)) {
+    updates.pinnedFlowProjectUrl = chosen.url;
+  }
+  await chrome.storage.session.set(updates);
+  const telemetry = await refreshAndPublishTelemetry();
+  const tabPin = await getFlowTabPinSummary();
+  return { ok: true, pinnedTabId: chosen.id, telemetry, tabPin };
+}
+
+async function dispatchToFlowTab(intent, allowFailover = true) {
+  const tab = await resolveTargetFlowTab({
+    autoCreateBackgroundTab: Boolean(intent && intent.action && intent.action !== 'flow_status'),
+  });
   if (!tab || typeof tab.id !== 'number') {
     return {
       ok: false,
@@ -345,7 +486,12 @@ async function dispatchToFlowTab(intent) {
       intent,
     });
     return finalResponse || { ok: false, error: 'Empty response from Flow content script.' };
-  } catch {
+  } catch (err) {
+    const firstMsg = err instanceof Error ? err.message : String(err || '');
+    if (allowFailover && /No tab with id|tab was closed/i.test(firstMsg)) {
+      await chrome.storage.session.remove('pinnedFlowTabId');
+      return dispatchToFlowTab(intent, false);
+    }
     // Content script may not be injected yet or had its context invalidated on extension reload
     try {
       await chrome.scripting.executeScript({
@@ -358,10 +504,15 @@ async function dispatchToFlowTab(intent) {
       });
       return retryResponse || { ok: false, error: 'No response after content script injection.' };
     } catch (injectErr) {
+      const injectMsg = injectErr instanceof Error ? injectErr.message : 'Unable to reach Flow tab.';
+      if (allowFailover && /No tab with id|tab was closed/i.test(injectMsg)) {
+        await chrome.storage.session.remove('pinnedFlowTabId');
+        return dispatchToFlowTab(intent, false);
+      }
       return {
         ok: false,
         code: 'CONTENT_SCRIPT_UNREACHABLE',
-        error: injectErr instanceof Error ? injectErr.message : 'Unable to reach Flow tab.',
+        error: injectMsg,
       };
     }
   }
@@ -1368,12 +1519,34 @@ if (typeof chrome !== 'undefined' && chrome.runtime) {
   }
 
   if (chrome.tabs?.onUpdated) {
-    chrome.tabs.onUpdated.addListener((_tabId, changeInfo, tab) => {
+    chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
       if (changeInfo.status !== 'complete') return;
-      if (!tab.url || !tab.url.startsWith('https://flow.google.com/')) return;
       (async () => {
+        const { pinnedFlowTabId } = await chrome.storage.session.get('pinnedFlowTabId');
+        if (
+          pinnedFlowTabId === tabId &&
+          tab.url &&
+          !tab.url.startsWith('https://flow.google.com/')
+        ) {
+          await chrome.storage.session.remove('pinnedFlowTabId');
+          await refreshAndPublishTelemetry();
+          return;
+        }
+        if (!tab.url || !tab.url.startsWith('https://flow.google.com/')) return;
         await ensureRelayWebSocket();
         await refreshAndPublishTelemetry();
+      })();
+    });
+  }
+
+  if (chrome.tabs?.onRemoved) {
+    chrome.tabs.onRemoved.addListener((closedTabId) => {
+      (async () => {
+        const { pinnedFlowTabId } = await chrome.storage.session.get('pinnedFlowTabId');
+        if (pinnedFlowTabId === closedTabId) {
+          await chrome.storage.session.remove('pinnedFlowTabId');
+          await refreshAndPublishTelemetry();
+        }
       })();
     });
   }
@@ -1551,7 +1724,12 @@ function executeProseMirrorMainWorldOp(op, rawText) {
 
           if (type === 'FLOW_CONTENT_TELEMETRY') {
             await ensureRelayWebSocket();
-            const telemetry = await refreshAndPublishTelemetry(message.status || null);
+            const targetTab = await resolveTargetFlowTab();
+            const isFromPinnedTab =
+              !targetTab || typeof sender?.tab?.id !== 'number' || sender.tab.id === targetTab.id;
+            const telemetry = await refreshAndPublishTelemetry(
+              isFromPinnedTab ? message.status || null : null
+            );
             sendResponse({ ok: true, telemetry });
             return;
           }
@@ -1559,10 +1737,11 @@ function executeProseMirrorMainWorldOp(op, rawText) {
           if (type === 'GET_POPUP_STATE') {
             await chrome.alarms.create(HEARTBEAT_ALARM, { periodInMinutes: 0.5 });
             const wsEnsure = await ensureRelayWebSocket();
-            const [config, telemetry, liveSessions, sessionStore] = await Promise.all([
+            const [config, telemetry, liveSessions, tabPin, sessionStore] = await Promise.all([
               getConfig(),
               refreshAndPublishTelemetry(),
               listScopedSessionTokens(),
+              getFlowTabPinSummary(),
               chrome.storage.session.get([
                 'wsConnectionMeta',
                 'checkpointQueue',
@@ -1608,6 +1787,7 @@ function executeProseMirrorMainWorldOp(op, rawText) {
                 adminSecret: '', // Never echo stored admin secret back to UI DOM
               },
               telemetry,
+              tabPin,
               wsConnectionMeta: {
                 ...(sessionStore.wsConnectionMeta || {}),
                 state: liveWsState,
@@ -1721,6 +1901,12 @@ function executeProseMirrorMainWorldOp(op, rawText) {
           if (type === 'RESET_CIRCUIT_BREAKER') {
             const { safety, telemetry } = await resetCircuitBreaker();
             sendResponse({ ok: true, safety, telemetry });
+            return;
+          }
+
+          if (type === 'PIN_ACTIVE_FLOW_TAB') {
+            const pinned = await pinActiveFlowTab();
+            sendResponse(pinned);
             return;
           }
 

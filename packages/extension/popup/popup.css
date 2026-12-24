@@ -278,6 +278,24 @@ body {
   font-variant-numeric: tabular-nums;
 }
 
+.tab-pin-bar {
+  margin-top: 8px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  background-color: var(--bg-subtle);
+  border: 1px solid var(--border-color);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.tab-pin-label {
+  font-size: 11px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
 .alert-banner {
   margin-top: 8px;
   padding: 8px 9px;

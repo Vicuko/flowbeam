@@ -113,8 +113,62 @@ describe('FlowBeam MV3 Extension, Cloudflare SQLite DO Relay & Cross-Doc Securit
       );
       assert.match(swSrc, /chrome\.runtime\.onInstalled\.addListener/);
       assert.match(swSrc, /chrome\.alarms\.onAlarm\.addListener/);
+      assert.match(swSrc, /chrome\.tabs\.onRemoved\.addListener/);
       assert.match(swSrc, /chrome\.runtime\.onMessage\.addListener/);
       assert.match(swSrc, /flowbeam-secret\./);
+    });
+
+    it('maintains sticky pinned Flow project tab ID across multi-tab sessions until closed', async () => {
+      const { isFlowProjectUrl, selectStickyFlowTab } = await import(
+        '../packages/extension/service-worker.js'
+      );
+
+      assert.equal(
+        isFlowProjectUrl('https://flow.google.com/fx/tools/flow/project/8f12a-bc90'),
+        true
+      );
+      assert.equal(isFlowProjectUrl('https://flow.google.com/fx/tools/flow'), false);
+
+      const workingProjectTab = {
+        id: 101,
+        active: false,
+        url: 'https://flow.google.com/fx/tools/flow/project/santa-batch-01',
+      };
+      const newlyFocusedHomeTab = {
+        id: 202,
+        active: true,
+        url: 'https://flow.google.com/fx/tools/flow',
+      };
+      const newlyFocusedSecondProjectTab = {
+        id: 303,
+        active: true,
+        url: 'https://flow.google.com/fx/tools/flow/project/other-project-02',
+      };
+
+      // 1. Initial boot with no pin prefers /project/* canvas over focused Flow home tab
+      const initialPick = selectStickyFlowTab([workingProjectTab, newlyFocusedHomeTab], null);
+      assert.equal(initialPick.nextPinnedTabId, 101);
+      assert.equal(initialPick.tab?.id, 101);
+
+      // 2. Once tab 101 is pinned, opening & focusing a second project tab keeps tab 101 pinned
+      const stickyPick = selectStickyFlowTab(
+        [workingProjectTab, newlyFocusedSecondProjectTab],
+        101
+      );
+      assert.equal(stickyPick.nextPinnedTabId, 101);
+      assert.equal(stickyPick.tab?.id, 101);
+
+      // 3. If a home tab was pinned earlier and a /project/* tab is open, upgrades pin to /project/*
+      const upgradedPick = selectStickyFlowTab([workingProjectTab, newlyFocusedHomeTab], 202);
+      assert.equal(upgradedPick.nextPinnedTabId, 101);
+
+      // 4. When pinned tab 101 is closed, fails over cleanly to remaining project tab 303
+      const failoverPick = selectStickyFlowTab(
+        [newlyFocusedHomeTab, newlyFocusedSecondProjectTab],
+        101
+      );
+      assert.equal(failoverPick.nextPinnedTabId, 303);
+      assert.equal(failoverPick.tab?.id, 303);
     });
   });
 

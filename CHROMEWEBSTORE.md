@@ -142,7 +142,8 @@ https://github.com/Vicuko/flowbeam
 
 | Version | Date | Changes | Status |
 |---------|------|---------|--------|
-| `0.1.11` | 2026-12-24 | Sweep Google Flow's virtualized project scroll container and anchor generation polling at `scrollHeight` (bottom) where new video tiles append in projects with `4+` clips. | Ready to Package |
+| `0.1.12` | 2026-12-24 | Pin the working Google Flow `/project/*` tab ID across multi-tab sessions (`pinnedFlowTabId`), ignore unpinned tab telemetry overrides, automatically fail over when a pinned tab closes, and surface a 1-click **Pin Active Tab** switcher when multiple Flow tabs are open. | Ready to Package |
+| `0.1.11` | 2026-12-24 | Sweep Google Flow's virtualized project scroll container and anchor generation polling at `scrollHeight` (bottom) where new video tiles append in projects with `4+` clips. | Superseded |
 | `0.1.10` | 2026-12-24 | Strip adjacent `<mat-icon>` glyph names (such as `close` in `/videoclose`) when verifying active `.direct-command-chip` state and clear residual backdrops before opening Settings. | Superseded |
 | `0.1.9` | 2026-12-24 | Added ProseMirror `EditorView` transaction bridge for unfocused background-tab `/video` command opening and non-destructive prompt updates that preserve inline `.direct-command-chip` nodes. | Superseded |
 | `0.1.8` | 2026-12-24 | Added unfocused background-tab ProseMirror `/` command insertion, bilingual project canvas auto-open, main-canvas vs. docked-panel composer disambiguation, and settings-overlay fallback. | Superseded |
