@@ -41,7 +41,7 @@ SUPPORT & DISCLAIMER
 Open-source repository, documentation, and issue tracker: https://github.com/Vicuko/flowbeam/issues
 FlowBeam is an independent open-source project and is not affiliated with, sponsored by, or endorsed by Google LLC.
 
-Version 0.1.15 — Hardened virtualized project scroller discovery on bare `<flow-video-tile>` / custom `<flow-*>` canvas layouts (`grid=0`), composer-scoped prompt submission verification for `/image` and `/animate`, and zero-credit Static-First keyframe export detection.
+Version 0.1.16 — Disambiguated main ProseMirror prompt `EditorView` from `<flow-editable-text>` nav-rail title inputs on `<flow-agent-chat-page>`, excluded `<flow-agent-session-thumbnail>` sidebar thumbnails from project canvas asset scraping, and restricted composer submit matching strictly to Generate controls.
 
 **Category** [REQUIRED]
 Developer Tools
@@ -143,7 +143,8 @@ https://github.com/Vicuko/flowbeam
 
 | Version | Date | Changes | Status |
 |---------|------|---------|--------|
-| `0.1.15` | 2026-12-24 | Discover virtualized scroll containers directly from `<flow-video-tile>` and custom `<flow-*>` canvas tiles when `<flow-grid-tile-container>` is absent (`grid=0`), scope Generate button lookup inside the composer with ProseMirror `InputEvent` + `Enter` submit confirmation, and support shadow-DOM / `srcset` / `data:image` keyframe cards. | Ready to Package |
+| `0.1.16` | 2026-12-24 | Filter `executeProseMirrorMainWorldOp` strictly to elements owning a live ProseMirror `EditorView` (preventing `<flow-editable-text>` nav-rail title inputs in document order from causing `no_pm_view` fallback), exclude `<flow-agent-session-thumbnail>` sidebar history images from canvas asset scraping, and exclude Agent sparkle icons from submit button matching. | Ready to Package |
+| `0.1.15` | 2026-12-24 | Discover virtualized scroll containers directly from `<flow-video-tile>` and custom `<flow-*>` canvas tiles when `<flow-grid-tile-container>` is absent (`grid=0`), scope Generate button lookup inside the composer with ProseMirror `InputEvent` + `Enter` submit confirmation, and support shadow-DOM / `srcset` / `data:image` keyframe cards. | Superseded |
 | `0.1.14` | 2026-12-24 | Bound `findComposerContainer()` strictly to the prompt bar on Angular `<app-root>` layouts and detect `<flow-image-tile>`, `<flow-collection-tile>`, CSS background-image tiles, and `/asb/` image cards during `0`-credit `Nano Banana` static keyframe generation. | Superseded |
 | `0.1.13` | 2026-12-24 | Added fail-closed `startFrameAssetId` and `referenceAssetIds` (`1..3` ingredients) project canvas attachment for Static-First image-to-video pipelines (`START_FRAME_NOT_FOUND` / `REFERENCE_ASSET_NOT_FOUND` / `ASSET_ATTACHMENT_FAILED`), plus autonomous unfocused background tab launch when zero Flow tabs are open. | Superseded |
 | `0.1.12` | 2026-12-24 | Pin the working Google Flow `/project/*` tab ID across multi-tab sessions (`pinnedFlowTabId`), ignore unpinned tab telemetry overrides, automatically fail over when a pinned tab closes, and surface a 1-click **Pin Active Tab** switcher when multiple Flow tabs are open. | Superseded |

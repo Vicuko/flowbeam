@@ -23,7 +23,7 @@ import {
   validateAgentIntent,
 } from './protocol.js';
 
-const SW_BUILD = '0.1.15';
+const SW_BUILD = '0.1.16';
 const HEARTBEAT_ALARM = 'flowbeam-heartbeat';
 const BURST_WINDOW_MS = 10 * 60 * 1_000;
 const CHECKPOINT_TIMEOUT_MS = 120_000;
@@ -1553,30 +1553,45 @@ if (typeof chrome !== 'undefined' && chrome.runtime) {
 
 function executeProseMirrorMainWorldOp(op, rawText) {
   const text = String(rawText ?? '');
-  const candidates = Array.from(
-    document.querySelectorAll('.ProseMirror[contenteditable="true"], [contenteditable="true"][role="textbox"]')
-  );
-  const editorEl =
-    candidates.find((el) => !el.closest('flow-agent-panel') && el.offsetWidth > 20 && el.offsetHeight > 10) ||
-    candidates[0] ||
-    null;
-  if (!editorEl) {
-    return { ok: false, reason: 'no_editor_element' };
-  }
-
-  // Locate ProseMirror's EditorView reference on editorEl or any descendant ViewDesc
-  let view = editorEl.pmViewDesc?.view || null;
-  if (!view) {
-    const walk = [editorEl, ...Array.from(editorEl.querySelectorAll('*'))];
+  const findPmView = (root) => {
+    if (!root) return null;
+    if (root.pmViewDesc?.view) return root.pmViewDesc.view;
+    const walk = typeof root.querySelectorAll === 'function' ? root.querySelectorAll('*') : [];
     for (const node of walk) {
-      if (node.pmViewDesc?.view) {
-        view = node.pmViewDesc.view;
+      if (node.pmViewDesc?.view) return node.pmViewDesc.view;
+    }
+    return null;
+  };
+
+  const orderedCandidates = [
+    ...Array.from(document.querySelectorAll('.ProseMirror[contenteditable="true"], .ProseMirror')),
+    ...Array.from(document.querySelectorAll('[contenteditable="true"][role="textbox"], [contenteditable="true"]')),
+  ].filter(
+    (el) =>
+      !el.closest(
+        'flow-editable-text, flow-agent-centric-nav-rail, flow-agent-session-nav-list, flow-banner, flow-retention-optin-banner, flow-agent-panel, header, nav'
+      )
+  );
+
+  let editorEl = null;
+  let view = null;
+  for (const requireVisibleSize of [true, false]) {
+    for (const cand of orderedCandidates) {
+      if (requireVisibleSize && (cand.offsetWidth <= 20 || cand.offsetHeight <= 10)) {
+        continue;
+      }
+      const v = findPmView(cand);
+      if (v && v.state && typeof v.dispatch === 'function') {
+        editorEl = cand;
+        view = v;
         break;
       }
     }
+    if (editorEl && view) break;
   }
-  if (!view || !view.state || typeof view.dispatch !== 'function') {
-    return { ok: false, reason: 'no_pm_view' };
+
+  if (!editorEl) {
+    return { ok: false, reason: orderedCandidates.length > 0 ? 'no_pm_view' : 'no_editor_element' };
   }
 
   try {

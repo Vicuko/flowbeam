@@ -10,7 +10,7 @@
  */
 
 (() => {
-  const CONTENT_BUILD = '0.1.15';
+  const CONTENT_BUILD = '0.1.16';
   if (globalThis.__FLOWBEAM_CONTENT_BUILD__ === CONTENT_BUILD) {
     return;
   }
@@ -1083,17 +1083,20 @@
   }
 
   function findComposerInput() {
+    const excludedChromeSelector =
+      'flow-editable-text, flow-agent-centric-nav-rail, flow-agent-session-nav-list, flow-banner, flow-retention-optin-banner, header, nav';
     const editableSelectors = [
       '.ProseMirror[contenteditable="true"]',
       '[contenteditable="true"][role="textbox"]',
       'main [contenteditable="true"]',
       '[contenteditable="true"]',
     ];
-    // Prefer main project composer outside docked flow-agent-panel first
+    // Prefer main project composer outside docked flow-agent-panel and nav-rail title inputs first
     for (const excludeAgentPanel of [true, false]) {
       for (const sel of editableSelectors) {
         const nodes = document.querySelectorAll(sel);
         for (const node of nodes) {
+          if (node.closest?.(excludedChromeSelector)) continue;
           if (excludeAgentPanel && node.closest?.('flow-agent-panel')) continue;
           if (isElementVisibleInViewport(node, 24, 12)) {
             return node;
@@ -1112,16 +1115,18 @@
     for (const sel of textareaSelectors) {
       const nodes = document.querySelectorAll(sel);
       for (const node of nodes) {
-        if (node.closest?.('flow-agent-panel')) continue;
+        if (node.closest?.(excludedChromeSelector) || node.closest?.('flow-agent-panel')) continue;
         if (isElementVisibleInViewport(node, 24, 12)) {
           return node;
         }
       }
     }
 
-    return document.querySelector(
-      '.ProseMirror[contenteditable="true"], textarea[data-flow-prompt], [contenteditable="true"][role="textbox"], main [contenteditable="true"], textarea'
-    );
+    return Array.from(
+      document.querySelectorAll(
+        '.ProseMirror[contenteditable="true"], textarea[data-flow-prompt], [contenteditable="true"][role="textbox"], main [contenteditable="true"], textarea'
+      )
+    ).find((el) => !el.closest?.(excludedChromeSelector)) || null;
   }
 
   async function ensureFlowProjectCanvasOpen() {
@@ -2415,6 +2420,7 @@
     } else {
       // 1. Primary path: dispatch real ProseMirror EditorView transaction in MAIN world (preserves .direct-command-chip & inline chips even when unfocused!)
       const pmSet = await callProseMirrorBridge('set_prompt', intent.prompt);
+      lastPmSetDiag = pmSet?.ok ? `ok(pos=${pmSet.insertStart},len=${pmSet.docTextLen})` : `err(${pmSet?.reason || 'none'})`;
       const probePrefix = intent.prompt.slice(0, 20).trim();
       if (!pmSet?.ok || !(input.textContent || '').includes(probePrefix)) {
         triggerRealClick(input);
@@ -2559,8 +2565,10 @@
     };
   }
 
+  let lastPmSetDiag = 'not_run';
+
   const FLOW_CUSTOM_TILE_RE =
-    /^flow-(?!error|agent|prompt|composer|header|nav|footer|menu|settings|toolbar|tooltip|icon|button|chip|dialog|modal)[a-z0-9-]*(?:tile|card|image|photo|media|asset|item|output|result)[a-z0-9-]*$/;
+    /^flow-(?!error|agent|prompt|composer|header|nav|rail|sidenav|banner|retention|editable|footer|menu|settings|toolbar|tooltip|icon|button|chip|dialog|modal)[a-z0-9-]*(?:tile|card|image|photo|media|asset|item|output|result)[a-z0-9-]*$/;
 
   function isFlowCustomTileTag(tagLower) {
     return Boolean(tagLower && FLOW_CUSTOM_TILE_RE.test(tagLower));
@@ -2575,7 +2583,7 @@
       if (btn.classList?.contains('settings-trigger-button')) return true;
       if (
         btn.closest?.(
-          'flow-video-tile, flow-image-tile, flow-collection-tile, flow-grid-tile-container, flow-agent-panel, header, nav, .cdk-overlay-pane, .direct-command-chip'
+          'flow-video-tile, flow-image-tile, flow-collection-tile, flow-grid-tile-container, flow-agent-panel, flow-agent-centric-nav-rail, flow-agent-session-nav-list, flow-banner, flow-retention-optin-banner, header, nav, .cdk-overlay-pane, .direct-command-chip'
         )
       ) {
         return true;
@@ -2591,11 +2599,13 @@
         (i.textContent || '').trim().toLowerCase()
       );
       const iconSubmitNames = insideComposer
-        ? new Set(['arrow_forward', 'arrow_upward', 'send', 'north', 'auto_awesome', 'spark'])
+        ? new Set(['arrow_forward', 'arrow_upward', 'send', 'north'])
         : new Set(['arrow_forward', 'arrow_upward', 'send']);
       const rawLabel = (btn.getAttribute('aria-label') || btn.textContent || '').trim().toLowerCase();
       if (
         rawLabel.includes('settings') ||
+        rawLabel.includes('expand') ||
+        rawLabel.includes('agent') ||
         rawLabel.includes('add ') ||
         rawLabel.includes('attach') ||
         rawLabel.includes('ingredient') ||
@@ -2716,7 +2726,13 @@
     const composerRoot = findComposerContainer();
     const isScrollableCanvasBox = (el, minDelta = 24) => {
       if (!el || el === document.body || el === document.documentElement) return false;
-      if (el.closest?.('flow-agent-panel, .cdk-overlay-pane, header, nav')) return false;
+      if (
+        el.closest?.(
+          'flow-agent-panel, flow-agent-centric-nav-rail, flow-agent-session-nav-list, .cdk-overlay-pane, header, nav'
+        )
+      ) {
+        return false;
+      }
       if (composerRoot && typeof composerRoot.contains === 'function' && composerRoot.contains(el)) {
         return false;
       }
@@ -2776,6 +2792,13 @@
 
   function isCanvasGridElement(el) {
     if (!el) return false;
+    if (
+      el.closest?.(
+        'flow-agent-centric-nav-rail, flow-agent-session-nav-list, flow-agent-session-thumbnail, flow-editable-text, flow-banner, flow-retention-optin-banner, header, nav'
+      )
+    ) {
+      return false;
+    }
     const tag = el.tagName?.toLowerCase() || '';
     if (isFlowCustomTileTag(tag)) return true;
     return Boolean(
@@ -2789,7 +2812,7 @@
     if (!el) return false;
     if (
       el.closest?.(
-        '[data-flow-composer], flow-prompt-box, flow-composer, flow-agent-panel, .cdk-overlay-pane, .direct-command-chip, .attachment-chip, .ingredient-chip, .reference-chip, .frame-chip'
+        '[data-flow-composer], flow-prompt-box, flow-composer, flow-agent-panel, flow-agent-centric-nav-rail, flow-agent-session-nav-list, flow-agent-session-thumbnail, flow-editable-text, flow-banner, flow-retention-optin-banner, mat-sidenav, aside, header, nav, .cdk-overlay-pane, .direct-command-chip, .attachment-chip, .ingredient-chip, .reference-chip, .frame-chip'
       )
     ) {
       return true;
@@ -3092,20 +3115,38 @@
 
     await nextAnimationFrame();
     let generateBtn = findGenerateButton();
-    for (let retry = 0; !generateBtn && retry < 15; retry += 1) {
+    for (let retry = 0; !generateBtn && retry < 18; retry += 1) {
       await sleepMs(160);
       generateBtn = findGenerateButton();
     }
     if (!generateBtn) {
+      const compRoot = findComposerContainer();
+      const compBtns = compRoot
+        ? Array.from(compRoot.querySelectorAll('button'))
+            .map((b) => {
+              const lbl = (b.getAttribute('aria-label') || b.textContent || '').replace(/\s+/g, ' ').trim();
+              const dis = b.disabled || b.getAttribute('aria-disabled') === 'true' ? ':dis' : '';
+              return `${lbl.slice(0, 24)}${dis}`;
+            })
+            .join('|')
+        : 'no_comp';
       return {
         ok: false,
         code: 'GENERATE_BUTTON_UNAVAILABLE',
-        error: 'Flow Generate button is disabled or not found.',
+        error: `Flow Generate button is disabled or not found (pmSet=${lastPmSetDiag}, compBtns=[${compBtns}]).`,
         creditsCharged: 0,
         status: quoteRes.status,
       };
     }
 
+    const clickedBtnDiag = (
+      generateBtn.getAttribute('aria-label') ||
+      generateBtn.textContent ||
+      'unnamed_btn'
+    )
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 28);
     clickAngularControl(generateBtn);
 
     // Verify prompt submission: if prompt text is still sitting in ProseMirror after 850ms,
@@ -3235,17 +3276,17 @@
     const diagFlowTags = Array.from(
       new Set(
         Array.from((document.querySelector('main, app-root') || document.body).getElementsByTagName('*'))
-          .slice(0, 2500)
+          .slice(0, 3500)
           .map((el) => el.tagName?.toLowerCase() || '')
-          .filter((t) => t.startsWith('flow-'))
+          .filter((t) => t.startsWith('flow-') && !t.startsWith('flow-agent-centric') && !t.startsWith('flow-nav-'))
       )
     )
-      .slice(0, 12)
+      .slice(0, 14)
       .join(',');
     return {
       ok: false,
       code: 'GENERATION_TIMEOUT',
-      error: `Timed out waiting for Flow media card to finish rendering (grid=${diagGrid}, imgTile=${diagImg}, vidTile=${diagVid}, colTile=${diagCol}, scrollers=${diagScrollers}, promptCleared=${diagPromptCleared}, chip=${diagChip}, agentPanel=${diagPanel}, flowTags=[${diagFlowTags}]).`,
+      error: `Timed out waiting for Flow media card to finish rendering (grid=${diagGrid}, imgTile=${diagImg}, vidTile=${diagVid}, colTile=${diagCol}, scrollers=${diagScrollers}, pmSet=${lastPmSetDiag}, btn=${clickedBtnDiag}, promptCleared=${diagPromptCleared}, chip=${diagChip}, agentPanel=${diagPanel}, flowTags=[${diagFlowTags}]).`,
       status: timeoutStatus,
     };
   }
