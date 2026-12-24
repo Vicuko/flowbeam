@@ -10,7 +10,7 @@
  */
 
 (() => {
-  const CONTENT_BUILD = '0.1.2';
+  const CONTENT_BUILD = '0.1.3';
   if (globalThis.__FLOWBEAM_CONTENT_BUILD__ === CONTENT_BUILD) {
     return;
   }
@@ -712,58 +712,90 @@
 
   function scanCreditQuoteFromRoot(root) {
     if (!root) return null;
+
+    // 1. Dec-2026 Flow settings popover credit link / label ("10 credits" / "10 créditos" / ".credit-cost-label")
+    const directQuoteLinks = root.querySelectorAll(
+      '.credit-cost-label, a, [role="link"], [data-testid*="quote" i]'
+    );
+    for (const node of directQuoteLinks) {
+      const txt = (node.textContent || node.getAttribute('aria-label') || '')
+        .replace(/[.,]/g, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+      const exactCredits = txt.match(/^(\d{1,5})\s*(?:credits?|cr[eé]ditos?)$/i);
+      if (exactCredits) {
+        return {
+          quotedCredits: Number.parseInt(exactCredits[1], 10),
+          source: 'dom_credit_cost_link',
+        };
+      }
+    }
+
     const candidates = root.querySelectorAll(
-      '[data-testid*="quote" i], [aria-live], span, div, p, button'
+      '[data-testid*="quote" i], [aria-live], span, div, p, button, a'
     );
     for (const node of candidates) {
       const txt = (node.textContent || node.getAttribute('aria-label') || '').replace(/,/g, '').trim();
       if (!txt || txt.length > 160) continue;
-      const willUseMatch = txt.match(/generating\s+will\s+use\s+(\d{1,5})\s+credits?/i);
+      const willUseMatch =
+        txt.match(/generating\s+will\s+use\s+(\d{1,5})\s+credits?/i) ||
+        txt.match(/(?:generar|se)\s+usar[aá]n?\s+(\d{1,5})\s+cr[eé]ditos?/i);
       if (willUseMatch) {
         return {
           quotedCredits: Number.parseInt(willUseMatch[1], 10),
           source: 'dom_generating_will_use',
         };
       }
-      const btnCostMatch = txt.match(/\bgenerate\b[^0-9]{0,20}(\d{1,5})\s*credits?/i);
+      const btnCostMatch = txt.match(/\b(?:generate|generar)\b[^0-9]{0,20}(\d{1,5})\s*(?:credits?|cr[eé]ditos?)/i);
       if (btnCostMatch) {
         return {
           quotedCredits: Number.parseInt(btnCostMatch[1], 10),
           source: 'dom_generate_button',
         };
       }
-      if (/\bfree\b|\b0\s*credits?\b/i.test(txt) && /generate|generating|will\s+use/i.test(txt)) {
+      if (/\bfree\b|\b0\s*(?:credits?|cr[eé]ditos?)\b/i.test(txt) && /generate|generating|will\s+use|generar/i.test(txt)) {
         return { quotedCredits: 0, source: 'dom_zero_credit_badge' };
       }
     }
     return null;
   }
 
+  async function clearCdkBackdrops() {
+    for (let i = 0; i < 4; i += 1) {
+      const backdrops = Array.from(
+        document.querySelectorAll('.cdk-overlay-backdrop.cdk-overlay-backdrop-showing, .cdk-overlay-backdrop')
+      );
+      if (backdrops.length === 0) return;
+      clickAngularControl(backdrops[backdrops.length - 1]);
+      await sleepMs(160);
+    }
+  }
+
   async function closeSettingsOverlayIfOpen(triggerBtn) {
     const getOpenPanes = () =>
-      Array.from(document.querySelectorAll('.cdk-overlay-pane')).filter((p) =>
-        isElementVisibleInViewport(p, 20, 20)
+      Array.from(document.querySelectorAll('.cdk-overlay-pane')).filter(
+        (p) =>
+          isElementVisibleInViewport(p, 20, 20) ||
+          Boolean(p.querySelector('.credit-cost-label, [role="radio"], [role="menuitem"]'))
       );
 
     for (let step = 0; step < 3; step += 1) {
       if (getOpenPanes().length === 0) return;
-      const target = document.activeElement || document.body;
-      target.dispatchEvent(
+      if (document.activeElement && typeof document.activeElement.blur === 'function') {
+        document.activeElement.blur();
+      }
+      (document.activeElement || document.body).dispatchEvent(
         new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true, cancelable: true })
       );
-      await sleepMs(140);
+      await sleepMs(180);
       if (getOpenPanes().length === 0) return;
 
-      const backdrop = document.querySelector('.cdk-overlay-backdrop');
-      if (backdrop) {
-        triggerRealClick(backdrop);
-        await sleepMs(140);
-        if (getOpenPanes().length === 0) return;
-      }
+      await clearCdkBackdrops();
+      if (getOpenPanes().length === 0) return;
 
       if (triggerBtn && step === 2) {
-        triggerRealClick(triggerBtn);
-        await sleepMs(140);
+        clickAngularControl(triggerBtn);
+        await sleepMs(180);
       }
     }
   }
@@ -799,34 +831,38 @@
     );
   }
 
-  async function configureAngularSettingsOverlay(intent) {
-    const triggerBtn = document.querySelector(
-      '.settings-trigger-button, button[aria-label="Settings trigger" i]'
-    );
+  async function configureAngularSettingsOverlay(intent, isDirectAgentFirst = false) {
+    const findSettingsTrigger = () =>
+      document.querySelector(
+        '.settings-trigger-button, button[aria-label="Settings trigger" i], button[aria-label*="configuraci" i][aria-haspopup], button[aria-label*="ajustes" i][aria-haspopup]'
+      );
+
+    const triggerBtn = findSettingsTrigger();
     if (!triggerBtn) {
       return false;
     }
 
     lastOverlayQuotedCredits = null;
     lastOverlayActiveModel = '';
-    clickAngularControl(triggerBtn);
 
     const findSettingsPane = () => {
       const panes = Array.from(document.querySelectorAll('.cdk-overlay-pane'));
       return (
         panes.find((p) =>
           p.querySelector(
-            '[role="radiogroup"], [role="radio"], [role="tablist"], [role="tab"], mat-button-toggle, button[aria-pressed]'
+            '.credit-cost-label, [role="radiogroup"], [role="radio"], [role="tablist"], [role="tab"], mat-button-toggle, button[aria-pressed]'
           )
         ) || null
       );
     };
 
-    let pane = null;
-    for (let i = 0; i < 15; i += 1) {
-      await sleepMs(80);
-      pane = findSettingsPane();
-      if (pane) break;
+    let pane = findSettingsPane();
+    for (let attempt = 0; attempt < 3 && !pane; attempt += 1) {
+      clickAngularControl(findSettingsTrigger() || triggerBtn);
+      for (let i = 0; i < 12 && !pane; i += 1) {
+        await sleepMs(100);
+        pane = findSettingsPane();
+      }
     }
 
     if (!pane) {
@@ -843,55 +879,45 @@
       const match = controls.find(predicate);
       if (match && !isAngularToggleActive(match)) {
         clickAngularControl(match);
-        await sleepMs(220);
+        await sleepMs(260);
       }
     };
 
-    // 1. Media type (Video vs Image)
-    await clickToggleMatching((r) => {
-      const iconTxt = (r.querySelector('mat-icon')?.textContent || '').trim().toLowerCase();
-      const fullTxt = (r.textContent || r.getAttribute('aria-label') || '')
-        .replace(/\s+/g, ' ')
-        .trim()
-        .toLowerCase();
-      if (intent.mediaType === 'video') {
-        return iconTxt === 'videocam' || iconTxt === 'movie' || /\bvideos?\b/.test(fullTxt);
-      }
-      return iconTxt === 'image' || /\bimages?\b/.test(fullTxt);
-    });
-
-    pane = findSettingsPane() || pane;
-
-    // 2. Aspect ratio (e.g., 9:16 -> crop_9_16 / portrait, 16:9 -> crop_16_9 / landscape)
-    if (intent.aspectRatio) {
-      const expectedIcon = `crop_${intent.aspectRatio.replace(':', '_')}`;
+    // 1. Classic layout only: Media type (Video/Vídeo vs Image/Imagen) & Ingredients/Frames
+    if (!isDirectAgentFirst) {
       await clickToggleMatching((r) => {
         const iconTxt = (r.querySelector('mat-icon')?.textContent || '').trim().toLowerCase();
         const fullTxt = (r.textContent || r.getAttribute('aria-label') || '')
           .replace(/\s+/g, ' ')
-          .trim();
-        if (iconTxt === expectedIcon || fullTxt.includes(intent.aspectRatio)) {
-          return true;
+          .trim()
+          .toLowerCase();
+        if (intent.mediaType === 'video') {
+          return iconTxt === 'videocam' || iconTxt === 'movie' || /\bv[ií]deos?\b/.test(fullTxt);
         }
-        if (intent.aspectRatio === '9:16') {
-          return iconTxt === 'crop_portrait' || /\bportrait\b/i.test(fullTxt);
-        }
-        if (intent.aspectRatio === '16:9') {
-          return iconTxt === 'crop_landscape' || /\blandscape\b/i.test(fullTxt);
-        }
-        return false;
+        return iconTxt === 'image' || /\b(?:images?|im[aá]genes?|imagen)\b/.test(fullTxt);
       });
-    }
 
-    // 3. Default output count to x1 so a single generation never silently bills x2/x4
-    await clickToggleMatching((r) => /^\s*x?1\s*$/i.test(r.textContent || ''));
+      if (intent.mediaType === 'video') {
+        const wantsFrames = Boolean(intent.startFrameAssetId);
+        await clickToggleMatching((r) => {
+          const fullTxt = (r.textContent || r.getAttribute('aria-label') || '').toLowerCase();
+          return wantsFrames
+            ? /\b(?:frames?|fotogramas?)\b/.test(fullTxt)
+            : /\b(?:ingredients?|ingredientes?)\b/.test(fullTxt);
+        });
+      }
+    }
 
     pane = findSettingsPane() || pane;
 
-    // 4. Model dropdown inside settings overlay
+    // 2. Model dropdown BEFORE aspect ratio (disambiguating [Lower Priority])
     const findModelDropdownBtn = (rootPane) =>
-      rootPane.querySelector('button[aria-label*="model" i], [role="combobox"][aria-label*="model" i]') ||
+      rootPane.querySelector(
+        'button[aria-label="Select model family" i], button[aria-label*="model" i], button[aria-label*="modelo" i], [role="combobox"][aria-label*="model" i]'
+      ) ||
       Array.from(rootPane.querySelectorAll('button, [role="combobox"]')).find((b) => {
+        const lbl = (b.getAttribute('aria-label') || '').toLowerCase();
+        if (lbl.startsWith('aspect ratio') || lbl.includes('aspecto')) return false;
         const icons = Array.from(b.querySelectorAll('mat-icon')).map((i) => (i.textContent || '').trim());
         return icons.includes('arrow_drop_down') || icons.includes('expand_more');
       });
@@ -906,59 +932,131 @@
 
     if (modelDropdownBtn && intent.model) {
       const desiredLower = cleanModelLabel(intent.model).toLowerCase();
-      const currentLower = cleanModelLabel(modelDropdownBtn.textContent).toLowerCase();
-
-      if (currentLower !== desiredLower) {
-        clickAngularControl(modelDropdownBtn);
-        await sleepMs(240);
-
-        const allPanes = Array.from(document.querySelectorAll('.cdk-overlay-pane'));
-        const menuPanes = allPanes.filter((p) => p !== pane);
-        const searchRoots = menuPanes.length > 0 ? [...menuPanes.reverse(), pane] : [pane];
-        const menuItems = searchRoots.flatMap((root) =>
-          Array.from(
-            root.querySelectorAll(
-              '[role="menuitem"], [role="menuitemradio"], [role="option"], mat-option, button.mat-mdc-menu-item'
-            )
-          )
-        );
-
-        let targetItem = menuItems.find(
-          (el) =>
-            cleanModelLabel(el.textContent).toLowerCase() === desiredLower &&
-            !/deprecated/i.test(el.textContent || '') &&
-            el.getAttribute('aria-disabled') !== 'true'
-        );
-
-        if (!targetItem) {
-          targetItem = menuItems.find(
-            (el) =>
-              cleanModelLabel(el.textContent).toLowerCase().includes(desiredLower) &&
-              !/deprecated/i.test(el.textContent || '') &&
-              el.getAttribute('aria-disabled') !== 'true'
-          );
+      const wantsLowerPriority = /lower\s+priority|baja\s+prioridad/i.test(desiredLower);
+      const matchesRequestedModel = (candidateText) => {
+        const cleaned = cleanModelLabel(candidateText).toLowerCase();
+        if (!cleaned || /deprecated|obsoleto/i.test(cleaned)) return false;
+        if (!wantsLowerPriority && /lower\s+priority|baja\s+prioridad/i.test(cleaned)) {
+          return false;
         }
+        return cleaned === desiredLower || cleaned.includes(desiredLower);
+      };
+
+      if (!matchesRequestedModel(modelDropdownBtn.textContent)) {
+        clickAngularControl(modelDropdownBtn);
+        let menuItems = [];
+        for (let t = 0; t < 12; t += 1) {
+          await sleepMs(120);
+          const allPanes = Array.from(document.querySelectorAll('.cdk-overlay-pane'));
+          const menuPanes = allPanes.filter((p) => p !== pane);
+          const searchRoots = menuPanes.length > 0 ? [...menuPanes.reverse()] : [pane];
+          menuItems = searchRoots.flatMap((root) =>
+            Array.from(
+              root.querySelectorAll(
+                '[role="menuitem"], [role="menuitemradio"], [role="option"], mat-option, button.mat-mdc-menu-item'
+              )
+            )
+          );
+          if (menuItems.length > 0) break;
+        }
+
+        const targetItem =
+          menuItems.find(
+            (el) =>
+              el.getAttribute('aria-disabled') !== 'true' &&
+              cleanModelLabel(el.textContent).toLowerCase() === desiredLower &&
+              (wantsLowerPriority || !/lower\s+priority|baja\s+prioridad/i.test(el.textContent || ''))
+          ) ||
+          menuItems.find(
+            (el) =>
+              el.getAttribute('aria-disabled') !== 'true' &&
+              matchesRequestedModel(el.textContent)
+          );
 
         if (targetItem) {
           clickAngularControl(targetItem);
-          await sleepMs(240);
+          await sleepMs(320);
         } else {
-          // Close only the nested model menu via Escape
           (document.activeElement || document.body).dispatchEvent(
             new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true, cancelable: true })
           );
-          await sleepMs(160);
+          await sleepMs(180);
+          if (!findSettingsPane()) {
+            clickAngularControl(findSettingsTrigger() || triggerBtn);
+            for (let i = 0; i < 10 && !findSettingsPane(); i += 1) {
+              await sleepMs(100);
+            }
+          }
         }
       }
     }
 
-    // 5. Capture live "Generating will use N credits" quote while settings pane is visible
-    await sleepMs(120);
+    pane = findSettingsPane() || pane;
+
+    // 3. Aspect ratio (Dec-2026 "Aspect ratio: <ratio>" menu button OR radio "9:16" / "16:9")
+    if (intent.aspectRatio) {
+      const aspectMenuBtn = pane.querySelector(
+        'button[aria-label^="Aspect ratio:" i], button[aria-label*="Relación de aspecto" i], button[aria-label*="Relacion de aspecto" i]'
+      );
+      if (aspectMenuBtn) {
+        const curLabel = (aspectMenuBtn.getAttribute('aria-label') || aspectMenuBtn.textContent || '').trim();
+        if (!curLabel.includes(intent.aspectRatio)) {
+          clickAngularControl(aspectMenuBtn);
+          let ratioItem = null;
+          const ratioRe = new RegExp(`^\\s*${intent.aspectRatio.replace(':', '\\:')}(?:\\s|$)`);
+          for (let t = 0; t < 10 && !ratioItem; t += 1) {
+            await sleepMs(100);
+            const items = Array.from(
+              document.querySelectorAll('.cdk-overlay-pane [role="menuitemradio"], .cdk-overlay-pane [role="menuitem"]')
+            );
+            ratioItem =
+              items.find((el) => ratioRe.test((el.textContent || el.getAttribute('aria-label') || '').trim())) ||
+              items.find((el) => (el.textContent || '').includes(intent.aspectRatio)) ||
+              null;
+          }
+          if (ratioItem) {
+            clickAngularControl(ratioItem);
+            await sleepMs(260);
+          } else {
+            (document.activeElement || document.body).dispatchEvent(
+              new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true, cancelable: true })
+            );
+            await sleepMs(160);
+          }
+        }
+      } else {
+        const expectedIcon = `crop_${intent.aspectRatio.replace(':', '_')}`;
+        await clickToggleMatching((r) => {
+          const iconTxt = (r.querySelector('mat-icon')?.textContent || '').trim().toLowerCase();
+          const fullTxt = (r.textContent || r.getAttribute('aria-label') || '')
+            .replace(/\s+/g, ' ')
+            .trim();
+          if (iconTxt === expectedIcon || fullTxt.includes(intent.aspectRatio)) {
+            return true;
+          }
+          if (intent.aspectRatio === '9:16') {
+            return iconTxt === 'crop_portrait' || /\b(?:portrait|vertical)\b/i.test(fullTxt);
+          }
+          if (intent.aspectRatio === '16:9') {
+            return iconTxt === 'crop_landscape' || /\b(?:landscape|horizontal)\b/i.test(fullTxt);
+          }
+          return false;
+        });
+      }
+    }
+
+    // 4. Default output count to x1 so a single generation never silently bills x2/x4
+    pane = findSettingsPane() || pane;
+    await clickToggleMatching((r) => /^\s*x1\s*$/i.test((r.textContent || r.getAttribute('aria-label') || '').trim()));
+
+    // 5. Capture live "<N> credits" quote while settings pane is visible
+    await sleepMs(220);
     pane = findSettingsPane() || pane;
     modelDropdownBtn = findModelDropdownBtn(pane) || modelDropdownBtn;
+    const triggerText = cleanModelLabel((findSettingsTrigger() || triggerBtn)?.textContent || '');
     const activeModelName = modelDropdownBtn
       ? cleanModelLabel(modelDropdownBtn.textContent)
-      : intent.model || '';
+      : triggerText || intent.model || '';
     lastOverlayActiveModel = activeModelName;
 
     const liveOverlayQuote = scanCreditQuoteFromRoot(pane);
@@ -974,7 +1072,7 @@
       lastOverlayQuotedCredits = { quotedCredits: 0, source: 'cdk_image_zero_credit' };
     }
 
-    await closeSettingsOverlayIfOpen(triggerBtn);
+    await closeSettingsOverlayIfOpen(findSettingsTrigger() || triggerBtn);
     return true;
   }
 
@@ -1038,25 +1136,232 @@
     return Boolean(findComposerInput());
   }
 
+  async function closeDockedAgentPanelIfOpen() {
+    const closeBtn = document.querySelector(
+      'flow-agent-panel .agent-panel-header button[aria-label="Close" i], flow-agent-panel .agent-panel-header button[aria-label="Cerrar" i]'
+    );
+    if (closeBtn) {
+      clickAngularControl(closeBtn);
+      await sleepMs(450);
+    }
+    await clearCdkBackdrops();
+  }
+
+  function findRemoveCommandButton() {
+    return document.querySelector(
+      'button[aria-label="Remove command" i], button[aria-label*="Quitar comando" i], button[aria-label*="Eliminar comando" i], .direct-command-chip button'
+    );
+  }
+
+  function isAgentFirstComposer() {
+    const hasLegacyAgentSwitch = Array.from(
+      document.querySelectorAll('[role="switch"], button[aria-pressed]')
+    ).some((el) => {
+      const lbl = (el.getAttribute('aria-label') || el.textContent || '').replace(/\s+/g, ' ').trim();
+      return /^(?:Flow\s+)?Agent$/i.test(lbl);
+    });
+    if (hasLegacyAgentSwitch) return false;
+    if (document.querySelector('.direct-command-chip') || findRemoveCommandButton()) {
+      return true;
+    }
+    const input = findComposerInput();
+    const hint = (
+      input?.getAttribute?.('aria-label') ||
+      input?.getAttribute?.('placeholder') ||
+      input?.getAttribute?.('data-placeholder') ||
+      ''
+    ).toLowerCase();
+    return hint.includes('direct prompting') || hint.includes('/ for ') || hint.includes('/ para ');
+  }
+
+  function setEditableText(input, text) {
+    if (!input) return;
+    if (input instanceof HTMLTextAreaElement || input instanceof HTMLInputElement) {
+      input.focus();
+      const proto =
+        input instanceof HTMLTextAreaElement
+          ? HTMLTextAreaElement.prototype
+          : HTMLInputElement.prototype;
+      const nativeSetter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+      if (nativeSetter) {
+        nativeSetter.call(input, text);
+      } else {
+        input.value = text;
+      }
+      input.dispatchEvent(
+        new InputEvent('input', {
+          bubbles: true,
+          inputType: text ? 'insertText' : 'deleteContentBackward',
+          data: text || null,
+        })
+      );
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+      return;
+    }
+
+    input.focus();
+    let applied = false;
+    try {
+      const selection = globalThis.getSelection?.();
+      if (selection) {
+        const range = document.createRange();
+        range.selectNodeContents(input);
+        selection.removeAllRanges();
+        selection.addRange(range);
+      }
+      if (typeof document.execCommand === 'function') {
+        applied = text
+          ? document.execCommand('insertText', false, text)
+          : document.execCommand('delete', false);
+      }
+    } catch {
+      applied = false;
+    }
+
+    const currentTxt = (input.textContent || '').trim();
+    const expectedCheck = text ? currentTxt.includes(text.slice(0, 18).trim()) : currentTxt === '';
+    if (!applied || !expectedCheck) {
+      if (input.classList?.contains('ProseMirror') || input.querySelector?.('p')) {
+        const para = document.createElement('p');
+        if (text) {
+          para.textContent = text;
+        } else {
+          para.appendChild(document.createElement('br'));
+        }
+        input.replaceChildren(para);
+      } else {
+        input.textContent = text;
+      }
+      input.dispatchEvent(
+        new InputEvent('beforeinput', {
+          bubbles: true,
+          cancelable: true,
+          inputType: text ? 'insertText' : 'deleteContentBackward',
+          data: text || null,
+        })
+      );
+      input.dispatchEvent(
+        new InputEvent('input', {
+          bubbles: true,
+          inputType: text ? 'insertText' : 'deleteContentBackward',
+          data: text || null,
+        })
+      );
+    }
+  }
+
+  async function ensureAgentFirstDirectCommand(intent) {
+    const command =
+      intent.mediaType === 'image'
+        ? 'image'
+        : intent.startFrameAssetId
+          ? 'animate'
+          : 'video';
+
+    const existingChip = document.querySelector('.direct-command-chip');
+    if (existingChip) {
+      const chipTxt = (existingChip.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+      const matchesExisting =
+        (command === 'video' && /\bv[ií]deo\b/.test(chipTxt)) ||
+        (command === 'image' && /\b(?:image|imagen)\b/.test(chipTxt)) ||
+        (command === 'animate' && /\b(?:animate|animar)\b/.test(chipTxt));
+      if (matchesExisting) {
+        return true;
+      }
+    }
+
+    const removeBtn = findRemoveCommandButton();
+    if (removeBtn) {
+      clickAngularControl(removeBtn);
+      await sleepMs(300);
+    }
+
+    const clearBtn = document.querySelector(
+      'button[aria-label="Clear prompt" i], button[aria-label*="Borrar" i]'
+    );
+    if (clearBtn && !clearBtn.disabled) {
+      clickAngularControl(clearBtn);
+      await sleepMs(160);
+    }
+
+    const input = findComposerInput();
+    if (!input) return false;
+
+    setEditableText(input, '');
+    await sleepMs(80);
+    input.dispatchEvent(
+      new KeyboardEvent('keydown', { key: '/', code: 'Slash', bubbles: true, cancelable: true })
+    );
+    setEditableText(input, '/');
+    input.dispatchEvent(
+      new KeyboardEvent('keyup', { key: '/', code: 'Slash', bubbles: true, cancelable: true })
+    );
+
+    const cmdRegex =
+      command === 'video'
+        ? /^\/v[ií]deo\b/i
+        : command === 'animate'
+          ? /^\/(?:animate|animar)\b/i
+          : /^\/(?:image|imagen)\b/i;
+
+    let cmdOption = null;
+    for (let t = 0; t < 15 && !cmdOption; t += 1) {
+      await sleepMs(120);
+      const options = Array.from(
+        document.querySelectorAll(
+          '[role="listbox"] [role="option"], .cdk-overlay-pane [role="option"], [role="menu"] [role="menuitem"]'
+        )
+      );
+      cmdOption =
+        options.find((opt) => cmdRegex.test((opt.textContent || opt.getAttribute('aria-label') || '').trim())) ||
+        options.find((opt) => {
+          const txt = (opt.textContent || opt.getAttribute('aria-label') || '').toLowerCase();
+          return txt.includes(`/${command}`);
+        }) ||
+        null;
+    }
+
+    if (!cmdOption) {
+      return false;
+    }
+
+    clickAngularControl(cmdOption);
+    for (let t = 0; t < 12; t += 1) {
+      await sleepMs(120);
+      if (findRemoveCommandButton() || document.querySelector('.direct-command-chip')) {
+        await sleepMs(200);
+        return true;
+      }
+    }
+    return Boolean(findRemoveCommandButton() || document.querySelector('.direct-command-chip'));
+  }
+
   async function populateComposerFields(intent) {
     await ensureFlowProjectCanvasOpen();
-    await ensureManualComposerMode();
+    await closeDockedAgentPanelIfOpen();
+
+    const agentFirst = isAgentFirstComposer();
+    if (agentFirst) {
+      await ensureAgentFirstDirectCommand(intent);
+    } else {
+      await ensureManualComposerMode();
+    }
     await nextAnimationFrame();
 
-    const handledByOverlay = await configureAngularSettingsOverlay(intent);
+    const handledByOverlay = await configureAngularSettingsOverlay(intent, agentFirst);
 
     if (!handledByOverlay) {
       // Legacy / flat DOM controls fallback
       const modeButtons = document.querySelectorAll('button, [role="tab"], [role="radio"]');
       for (const btn of modeButtons) {
         const txt = (btn.textContent || btn.getAttribute('aria-label') || '').trim().toLowerCase();
-        if (intent.mediaType === 'image' && (txt === 'image' || txt === 'images')) {
+        if (intent.mediaType === 'image' && (txt === 'image' || txt === 'images' || txt === 'imagen')) {
           if (btn.getAttribute('aria-selected') !== 'true' && btn.getAttribute('aria-pressed') !== 'true') {
             triggerRealClick(btn);
           }
           break;
         }
-        if (intent.mediaType === 'video' && (txt === 'video' || txt === 'videos')) {
+        if (intent.mediaType === 'video' && (txt === 'video' || txt === 'videos' || txt === 'vídeo')) {
           if (btn.getAttribute('aria-selected') !== 'true' && btn.getAttribute('aria-pressed') !== 'true') {
             triggerRealClick(btn);
           }
@@ -1243,7 +1548,7 @@
 
   function findGenerateButton() {
     const explicit = document.querySelector(
-      'button[data-flow-generate], button[data-testid*="generate" i], button.generate-icon-button, button[aria-label="Start generation" i]'
+      'button[data-flow-generate], button[data-testid*="generate" i], button.generate-icon-button, button[aria-label="Start generation" i], button[aria-label*="Iniciar generaci" i]'
     );
     if (explicit && !explicit.disabled && explicit.getAttribute('aria-disabled') !== 'true') {
       return explicit;
@@ -1263,8 +1568,10 @@
       const label = (btn.textContent || btn.getAttribute('aria-label') || '').trim().toLowerCase();
       if (
         label === 'generate' ||
+        label === 'generar' ||
         label === 'start generation' ||
         label.startsWith('generate ') ||
+        label.startsWith('generar ') ||
         label.includes('create video')
       ) {
         return btn;
@@ -1278,7 +1585,7 @@
       document.querySelectorAll(
         'flow-grid-tile-container, [data-asset-id], [data-flow-asset-id], [data-media-id], [data-flowbeam-asset-id], article[data-id], [data-testid*="asset-card" i], main figure'
       )
-    );
+    ).filter((card) => !card.querySelector?.('flow-collection-tile, flow-error-tile'));
 
     const coveredMedia = new Set();
     for (const card of explicitCards) {
@@ -1301,29 +1608,52 @@
     const items = await mapElementsBatched(combinedNodes, (card) => {
       const isDirectVideo = card.tagName?.toLowerCase() === 'video';
       const isDirectImg = card.tagName?.toLowerCase() === 'img';
+      const hasFlowVideoTile = Boolean(card.querySelector?.('flow-video-tile'));
       const videoEl = isDirectVideo ? card : card.querySelector?.('video');
       const imgEl = isDirectImg ? card : card.querySelector?.('img');
-      const mediaType = videoEl ? 'video' : 'image';
-      const src = videoEl?.currentSrc || videoEl?.src || imgEl?.currentSrc || imgEl?.src || '';
+      const mediaType = isDirectVideo || hasFlowVideoTile || Boolean(videoEl) ? 'video' : 'image';
+      const videoSrc =
+        videoEl?.currentSrc ||
+        videoEl?.src ||
+        videoEl?.querySelector?.('source[src]')?.getAttribute('src') ||
+        '';
+      const imgSrc = imgEl?.currentSrc || imgEl?.src || '';
+      const src = videoSrc || imgSrc;
+
+      const cardText = (card.innerText || card.textContent || '').trim();
+      const hasPercentProgress = /\b\d{1,3}\s*%/.test(cardText);
+      const isBusy =
+        hasPercentProgress ||
+        (hasFlowVideoTile && !videoSrc && !imgSrc);
+
+      const nestedMediaId =
+        card.querySelector?.('[data-media-id]')?.getAttribute('data-media-id') || '';
+      const uuidFromSrc = src.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i)?.[0] || '';
+      const cardAriaLabel = (card.getAttribute('aria-label') || '').trim();
 
       let rawId =
         card.getAttribute('data-asset-id') ||
         card.getAttribute('data-flow-asset-id') ||
         card.getAttribute('data-media-id') ||
+        nestedMediaId ||
+        uuidFromSrc ||
         card.getAttribute('data-flowbeam-asset-id') ||
         card.getAttribute('data-id') ||
         card.id ||
         '';
       let safeId = rawId.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 80);
 
-      if (!safeId && src) {
-        safeId = deriveDeterministicAssetId(src, mediaType, seenIds.size);
+      if (!safeId && (cardAriaLabel || src)) {
+        const stableSeed = hasFlowVideoTile && cardAriaLabel ? `title:${cardAriaLabel}` : src;
+        safeId = deriveDeterministicAssetId(stableSeed, mediaType, seenIds.size);
+      }
+      if (safeId && card.getAttribute('data-flowbeam-asset-id') !== safeId) {
         card.setAttribute('data-flowbeam-asset-id', safeId);
       }
 
       const title = (
         card.getAttribute('data-prompt') ||
-        card.getAttribute('aria-label') ||
+        cardAriaLabel ||
         card.querySelector?.('figcaption, [data-testid*="prompt" i]')?.textContent ||
         imgEl?.alt ||
         ''
@@ -1335,7 +1665,8 @@
         assetId: safeId,
         mediaType,
         title,
-        hasMediaSource: Boolean(src),
+        isBusy,
+        hasMediaSource: !isBusy && Boolean(src || hasFlowVideoTile),
         availableExportTiers:
           mediaType === 'video'
             ? ['270p_gif', '720p_original', '1080p_upscaled', '4k_upscaled_paid']
@@ -1343,13 +1674,16 @@
       };
     });
 
-    return items.filter((item) => {
-      if (!/^[A-Za-z0-9_-]{3,80}$/.test(item.assetId) || seenIds.has(item.assetId)) {
-        return false;
-      }
-      seenIds.add(item.assetId);
-      return true;
-    });
+    return items
+      .filter((item) => {
+        if (item.isBusy) return false;
+        if (!/^[A-Za-z0-9_-]{3,80}$/.test(item.assetId) || seenIds.has(item.assetId)) {
+          return false;
+        }
+        seenIds.add(item.assetId);
+        return true;
+      })
+      .map(({ isBusy: _omitted, ...clean }) => clean);
   }
 
   async function handleFlowGenerate(intent) {
@@ -1369,8 +1703,15 @@
       };
     }
 
+    // Scroll Flow grid container to top so newly rendered tiles mount inside the virtualized viewport
+    document.querySelectorAll('.page-container').forEach((el) => {
+      el.scrollTop = 0;
+    });
+    await nextAnimationFrame();
+
     const beforeAssets = await scrapeAssetCards(60);
     const knownIds = new Set(beforeAssets.map((a) => a.assetId));
+    const existingErrorCount = document.querySelectorAll('flow-grid-tile-container flow-error-tile').length;
     const creditsBefore = quoteRes.status.flowCredits.remaining;
 
     await nextAnimationFrame();
@@ -1389,10 +1730,11 @@
       };
     }
 
-    triggerRealClick(generateBtn);
+    clickAngularControl(generateBtn);
 
-    // Poll cleanly for completion, challenge, or 403 error banner (up to 180s)
-    const deadline = Date.now() + 180_000;
+    // Poll cleanly for completion, error tile, challenge, or 403 error banner (up to 190s)
+    const deadline = Date.now() + 190_000;
+    let candidateSettlingId = '';
     while (Date.now() < deadline) {
       await sleepMs(2_000);
 
@@ -1419,9 +1761,40 @@
         };
       }
 
+      const errorTiles = document.querySelectorAll('flow-grid-tile-container flow-error-tile');
+      if (errorTiles.length > existingErrorCount) {
+        const topErr = errorTiles[0];
+        const reason = (
+          topErr?.querySelector?.('.error-message-text')?.textContent ||
+          topErr?.textContent ||
+          'Flow failed to generate this clip.'
+        )
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 240);
+        const failStatus = await scrapeFlowStatus();
+        return {
+          ok: false,
+          code: 'FLOW_TILE_ERROR',
+          error: `Google Flow reported generation failure: ${reason}`,
+          creditsCharged: 0,
+          status: failStatus,
+        };
+      }
+
       const currentAssets = await scrapeAssetCards(40);
-      const created = currentAssets.find((a) => !knownIds.has(a.assetId) && a.hasMediaSource);
+      const created = currentAssets.find(
+        (a) =>
+          !knownIds.has(a.assetId) &&
+          a.hasMediaSource &&
+          (!intent.mediaType || a.mediaType === intent.mediaType)
+      );
       if (created) {
+        // Video tiles settle their final aria-label title shortly after 100% completes; confirm across 2 consecutive ticks
+        if (created.mediaType === 'video' && candidateSettlingId !== created.assetId) {
+          candidateSettlingId = created.assetId;
+          continue;
+        }
         const afterStatus = await scrapeFlowStatus({ forceRefreshCredits: true });
         const creditsAfter = afterStatus.flowCredits.remaining;
         const measuredDelta =
@@ -1458,6 +1831,102 @@
     return btoa(parts.join(''));
   }
 
+  function readDirectVideoUrl(root) {
+    if (!root) return '';
+    const v = root.matches?.('video') ? root : root.querySelector?.('video');
+    if (!v) return '';
+    return (
+      v.currentSrc ||
+      v.src ||
+      v.querySelector?.('source[src]')?.getAttribute('src') ||
+      ''
+    );
+  }
+
+  async function resolveVideoStreamUrlFromCard(targetCard) {
+    let url = readDirectVideoUrl(targetCard);
+    if (url) return url;
+
+    // 1. Hover tile to trigger Flow's lazy <video> preview player mount
+    if (typeof targetCard.scrollIntoView === 'function') {
+      try {
+        targetCard.scrollIntoView({ block: 'center', inline: 'nearest' });
+      } catch {
+        targetCard.scrollIntoView();
+      }
+    }
+    const hoverTarget = targetCard.querySelector?.('flow-video-tile') || targetCard;
+    const rect = typeof hoverTarget.getBoundingClientRect === 'function'
+      ? hoverTarget.getBoundingClientRect()
+      : { left: 200, top: 200, width: 200, height: 300 };
+    const evOpts = {
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+      clientX: rect.left + rect.width / 2,
+      clientY: rect.top + rect.height / 2,
+    };
+    if (typeof PointerEvent === 'function') {
+      hoverTarget.dispatchEvent(new PointerEvent('pointerenter', { ...evOpts, pointerId: 1, isPrimary: true }));
+      hoverTarget.dispatchEvent(new PointerEvent('pointerover', { ...evOpts, pointerId: 1, isPrimary: true }));
+      hoverTarget.dispatchEvent(new PointerEvent('pointermove', { ...evOpts, pointerId: 1, isPrimary: true }));
+    }
+    if (typeof MouseEvent === 'function') {
+      hoverTarget.dispatchEvent(new MouseEvent('mouseenter', evOpts));
+      hoverTarget.dispatchEvent(new MouseEvent('mouseover', evOpts));
+      hoverTarget.dispatchEvent(new MouseEvent('mousemove', evOpts));
+    }
+
+    for (let t = 0; t < 8; t += 1) {
+      await sleepMs(250);
+      url = readDirectVideoUrl(targetCard);
+      if (url) return url;
+    }
+
+    // 2. Background-tab fallback: open Flow's detail player view to mount <video src>, capture URL, then close
+    const preExistingVideoUrls = new Set(
+      Array.from(document.querySelectorAll('video'))
+        .map((v) => readDirectVideoUrl(v))
+        .filter(Boolean)
+    );
+
+    const openTarget =
+      targetCard.querySelector?.('flow-video-tile img, flow-video-tile, a, img') || targetCard;
+    clickAngularControl(openTarget);
+
+    let capturedUrl = '';
+    for (let t = 0; t < 16 && !capturedUrl; t += 1) {
+      await sleepMs(250);
+      capturedUrl = readDirectVideoUrl(targetCard);
+      if (capturedUrl) break;
+      const allVideos = Array.from(document.querySelectorAll('video'));
+      const newVideo =
+        allVideos.find((v) => {
+          const u = readDirectVideoUrl(v);
+          return Boolean(u && !preExistingVideoUrls.has(u));
+        }) || allVideos.find((v) => Boolean(readDirectVideoUrl(v)));
+      if (newVideo) {
+        capturedUrl = readDirectVideoUrl(newVideo);
+      }
+    }
+
+    // Return cleanly to project grid if detail view opened
+    const backBtn = document.querySelector(
+      'button[aria-label="Back button to go to previous page" i], .cdk-overlay-pane button[aria-label="Close" i]'
+    );
+    if (backBtn) {
+      clickAngularControl(backBtn);
+      await sleepMs(250);
+    } else {
+      (document.activeElement || document.body).dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true, cancelable: true })
+      );
+      await sleepMs(200);
+    }
+
+    return capturedUrl;
+  }
+
   async function handleFlowDownloadAsset(intent) {
     const exportTier = intent.exportTier || '1080p_upscaled';
     if (exportTier === '4k_upscaled_paid' && intent.allowPaid4k !== true) {
@@ -1478,7 +1947,7 @@
       };
     }
 
-    // Ensure any standalone <video> tiles are stamped with deterministic data-flowbeam-asset-id
+    // Ensure tiles are stamped with deterministic data-flowbeam-asset-id
     await scrapeAssetCards(80);
     await nextAnimationFrame();
 
@@ -1487,16 +1956,20 @@
     );
     let targetCard = null;
     for (const card of allCards) {
-      const rawId = (
-        card.getAttribute('data-asset-id') ||
-        card.getAttribute('data-flow-asset-id') ||
-        card.getAttribute('data-media-id') ||
-        card.getAttribute('data-flowbeam-asset-id') ||
-        card.getAttribute('data-id') ||
-        card.id ||
-        ''
-      ).replace(/[^A-Za-z0-9_-]/g, '');
-      if (rawId === intent.assetId) {
+      const nestedMediaId =
+        card.querySelector?.('[data-media-id]')?.getAttribute('data-media-id') || '';
+      const candidates = [
+        card.getAttribute('data-asset-id'),
+        card.getAttribute('data-flow-asset-id'),
+        card.getAttribute('data-media-id'),
+        nestedMediaId,
+        card.getAttribute('data-flowbeam-asset-id'),
+        card.getAttribute('data-id'),
+        card.id,
+      ]
+        .filter(Boolean)
+        .map((v) => String(v).replace(/[^A-Za-z0-9_-]/g, ''));
+      if (candidates.includes(intent.assetId)) {
         targetCard = card;
         break;
       }
@@ -1510,6 +1983,10 @@
         status,
       };
     }
+
+    const isVideoAsset =
+      targetCard.tagName?.toLowerCase() === 'video' ||
+      Boolean(targetCard.querySelector?.('flow-video-tile, video'));
 
     // Check tier export link / menu option matching requested exportTier
     const tierKeywords = EXPORT_TIER_LABELS[exportTier] || ['1080p'];
@@ -1533,10 +2010,14 @@
     }
 
     if (!downloadUrl) {
-      const mediaNode = targetCard.matches?.('video, img')
-        ? targetCard
-        : targetCard.querySelector?.('video, img');
-      downloadUrl = mediaNode?.currentSrc || mediaNode?.src || '';
+      if (isVideoAsset) {
+        downloadUrl = await resolveVideoStreamUrlFromCard(targetCard);
+      } else {
+        const imgNode = targetCard.matches?.('img')
+          ? targetCard
+          : targetCard.querySelector?.('img');
+        downloadUrl = imgNode?.currentSrc || imgNode?.src || '';
+      }
     }
 
     if (!downloadUrl) {
