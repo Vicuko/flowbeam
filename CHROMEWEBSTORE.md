@@ -41,7 +41,7 @@ SUPPORT & DISCLAIMER
 Open-source repository, documentation, and issue tracker: https://github.com/Vicuko/flowbeam/issues
 FlowBeam is an independent open-source project and is not affiliated with, sponsored by, or endorsed by Google LLC.
 
-Version 0.1.21 — Preserved and restored `.ProseMirror-focused` (`view.focused = true`) via synthetic `FocusEvent('focus')` + async `MutationObserver` flush across unfocused background tabs so Zoneless Angular `<flow-rich-text-editor>` commits prompt text without requiring browser tab focus.
+Version 0.1.22 — Hardened immediate post-generation `1080p_upscaled` video stream resolution in `<flow-agent-chat-page>` so `flowbeam download` waits up to 10 seconds for the target tile's lazy `<video src>` stream instead of falling back to an earlier chat bubble's `<video>`, and added `--asset <assetId>` CLI flag support alongside positional `<assetId>`.
 
 **Category** [REQUIRED]
 Developer Tools
@@ -143,7 +143,8 @@ https://github.com/Vicuko/flowbeam
 
 | Version | Date | Changes | Status |
 |---------|------|---------|--------|
-| `0.1.21` | 2026-12-25 | Preserve `.ProseMirror-focused` when closing the CDK Settings overlay (preventing `document.activeElement.blur()` from disabling ProseMirror's `DOMObserver` in background tabs) and dispatch synthetic `FocusEvent('focus')` + async `95ms` `MutationObserver` flush in MAIN world on `set_prompt`. | Ready to Package |
+| `0.1.22` | 2026-12-25 | Prevent immediate post-render `resolveVideoStreamUrlFromCard()` downloads from falling back to unrelated pre-existing `<video>` elements in `<flow-chat-feed>`, extend lazy stream mount polling to `10s`, and accept `--asset <assetId>` in `flowbeam download`. | Ready to Package |
+| `0.1.21` | 2026-12-25 | Preserve `.ProseMirror-focused` when closing the CDK Settings overlay (preventing `document.activeElement.blur()` from disabling ProseMirror's `DOMObserver` in background tabs) and dispatch synthetic `FocusEvent('focus')` + async `95ms` `MutationObserver` flush in MAIN world on `set_prompt`. | Superseded |
 | `0.1.20` | 2026-12-24 | Restore `DOMObserver` `insertText` (`setEditableText`) for prompt text population on `<flow-rich-text-editor>` when `pmViewDesc` is Closure-minified (ensuring Angular's reactive prompt control updates identically to `/video` batch generations) and add 10-second fast-fail `SUBMIT_NOT_ACCEPTED` diagnostics instead of waiting `190s` on unaccepted submissions. | Superseded |
 | `0.1.19` | 2026-12-24 | Use two-frame `DOMObserver` `insertText` (`'/' -> '/<command>'`) for slash-command chip activation (since ProseMirror slash-suggestion plugins ignore `ClipboardEvent('paste')`), ignore `0×0` hidden `.settings-trigger-button` elements while in Agent conversational mode, and target `<flow-base-prompt-box>` directly. | Superseded |
 | `0.1.18` | 2026-12-24 | Dispatch composer prompt submission in MAIN world (`submit_composer`) on the bottom-most visible `Start generation` control outside `<flow-chat-feed>`, exclude `.mat-mdc-button-disabled` interactive disabled buttons, and allow `findComposerContainer()` to climb up to `depth < 8` outside `<flow-chat-feed>` so outer composer toolbar actions are always reachable. | Superseded |

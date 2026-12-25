@@ -10,7 +10,7 @@
  */
 
 (() => {
-  const CONTENT_BUILD = '0.1.21';
+  const CONTENT_BUILD = '0.1.22';
   if (globalThis.__FLOWBEAM_CONTENT_BUILD__ === CONTENT_BUILD) {
     return;
   }
@@ -3503,16 +3503,17 @@
     clickAngularControl(openTarget);
 
     let capturedUrl = '';
-    for (let t = 0; t < 16 && !capturedUrl; t += 1) {
+    for (let t = 0; t < 40 && !capturedUrl; t += 1) {
       await sleepMs(250);
       capturedUrl = readDirectVideoUrl(targetCard);
       if (capturedUrl) break;
       const allVideos = Array.from(document.querySelectorAll('video'));
-      const newVideo =
-        allVideos.find((v) => {
-          const u = readDirectVideoUrl(v);
-          return Boolean(u && !preExistingVideoUrls.has(u));
-        }) || allVideos.find((v) => Boolean(readDirectVideoUrl(v)));
+      const newVideo = allVideos.find((v) => {
+        const u = readDirectVideoUrl(v);
+        if (!u) return false;
+        if (!preExistingVideoUrls.has(u)) return true;
+        return Boolean(targetCard.contains?.(v) || v.closest?.('.cdk-overlay-container'));
+      });
       if (newVideo) {
         capturedUrl = readDirectVideoUrl(newVideo);
       }

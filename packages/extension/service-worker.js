@@ -23,7 +23,7 @@ import {
   validateAgentIntent,
 } from './protocol.js';
 
-const SW_BUILD = '0.1.21';
+const SW_BUILD = '0.1.22';
 const HEARTBEAT_ALARM = 'flowbeam-heartbeat';
 const BURST_WINDOW_MS = 10 * 60 * 1_000;
 const CHECKPOINT_TIMEOUT_MS = 120_000;

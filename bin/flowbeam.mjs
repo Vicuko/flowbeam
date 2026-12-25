@@ -74,6 +74,7 @@ export function parseCliArgs(argv) {
       'start-frame': { type: 'string' },
       ref: { type: 'string', multiple: true },
       limit: { type: 'string', short: 'l' },
+      asset: { type: 'string' },
       out: { type: 'string', short: 'o' },
       tier: { type: 'string' },
       'allow-paid-4k': { type: 'boolean' },
@@ -275,7 +276,7 @@ async function main(argv = process.argv.slice(2)) {
   }
 
   if (command === 'download') {
-    const assetId = positionals[1] || '';
+    const assetId = positionals[1] || (typeof values.asset === 'string' ? values.asset.trim() : '');
     if (!assetId) {
       throw new Error('Usage: flowbeam download <assetId> --out <file> [--tier <tier>] [--allow-paid-4k]');
     }

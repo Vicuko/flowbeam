@@ -152,7 +152,7 @@ document.addEventListener(
 // FlowBeam Popup State & Controls
 // ============================================================================
 
-const POPUP_BUILD = '0.1.21';
+const POPUP_BUILD = '0.1.22';
 
 const els = {
   swUpdateBanner: document.getElementById('sw-update-banner'),
