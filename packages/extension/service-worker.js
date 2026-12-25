@@ -23,7 +23,7 @@ import {
   validateAgentIntent,
 } from './protocol.js';
 
-const SW_BUILD = '0.1.20';
+const SW_BUILD = '0.1.21';
 const HEARTBEAT_ALARM = 'flowbeam-heartbeat';
 const BURST_WINDOW_MS = 10 * 60 * 1_000;
 const CHECKPOINT_TIMEOUT_MS = 120_000;
@@ -1551,7 +1551,7 @@ if (typeof chrome !== 'undefined' && chrome.runtime) {
     });
   }
 
-function executeProseMirrorMainWorldOp(op, rawText) {
+async function executeProseMirrorMainWorldOp(op, rawText) {
   const text = String(rawText ?? '');
   const excludedSelector =
     'flow-chat-feed, flow-chat-request-bubble, flow-chat-media-gallery, flow-editable-text, flow-agent-centric-nav-rail, flow-agent-session-nav-list, flow-banner, flow-retention-optin-banner, flow-agent-panel, header, nav';
@@ -2018,15 +2018,25 @@ function executeProseMirrorMainWorldOp(op, rawText) {
     };
   }
 
+  const ensureProseMirrorFocusedState = () => {
+    if (typeof editorEl.focus === 'function') {
+      editorEl.focus();
+    }
+    if (!editorEl.classList?.contains('ProseMirror-focused')) {
+      editorEl.dispatchEvent(new FocusEvent('focus', { bubbles: false, composed: true }));
+      editorEl.dispatchEvent(new FocusEvent('focusin', { bubbles: true, composed: true }));
+    }
+  };
+
   try {
     if (!view) {
       if (op === 'trigger_slash') {
-        // ProseMirror slash-suggestion plugins ignore ClipboardEvent('paste') by design;
-        // defer to content-script's async two-frame DOMObserver insertText('/' -> '/<command>').
+        ensureProseMirrorFocusedState();
         return { ok: false, reason: 'defer_to_dom_slash' };
       }
 
       if (op === 'confirm_slash') {
+        ensureProseMirrorFocusedState();
         const enterDown = new KeyboardEvent('keydown', {
           key: 'Enter',
           code: 'Enter',
@@ -2050,9 +2060,87 @@ function executeProseMirrorMainWorldOp(op, rawText) {
       }
 
       if (op === 'set_prompt') {
-        // Defer to content-script's DOMObserver setEditableText (insertText), which updates
-        // Angular's <flow-rich-text-editor> reactive model reliably unlike synthetic ClipboardEvent('paste').
-        return { ok: false, reason: 'defer_to_dom_observer' };
+        // Restore ProseMirror's view.focused = true (.ProseMirror-focused) via synthetic FocusEvent('focus')
+        // so ProseMirror's DOMObserver actively observes and flushes <p> text mutations in background tabs!
+        ensureProseMirrorFocusedState();
+        await new Promise((r) => setTimeout(r, 25));
+
+        const targetP = editorEl.querySelector('p') || editorEl;
+        const inlineChips = editorEl.querySelectorAll(
+          '.direct-command-chip, .attachment-chip, .ingredient-chip, .reference-chip, .frame-chip, [data-flow-attached-asset]'
+        );
+        const lastChip = inlineChips.length > 0 ? inlineChips[inlineChips.length - 1] : null;
+        const outStr = lastChip && text && !text.startsWith(' ') ? ` ${text}` : text;
+
+        targetP.dispatchEvent(
+          new InputEvent('beforeinput', {
+            bubbles: true,
+            cancelable: true,
+            composed: true,
+            inputType: outStr ? 'insertText' : 'deleteContentBackward',
+            data: outStr || null,
+          })
+        );
+
+        let caretNode = null;
+        if (lastChip) {
+          let chipRoot = lastChip;
+          while (
+            chipRoot.parentElement &&
+            chipRoot.parentElement !== editorEl &&
+            chipRoot.parentElement !== targetP
+          ) {
+            chipRoot = chipRoot.parentElement;
+          }
+          while (chipRoot.nextSibling) {
+            chipRoot.nextSibling.remove();
+          }
+          if (outStr) {
+            caretNode = document.createTextNode(outStr);
+            chipRoot.parentNode.appendChild(caretNode);
+          }
+        } else if (outStr) {
+          caretNode = document.createTextNode(outStr);
+          targetP.replaceChildren(caretNode);
+        } else {
+          targetP.replaceChildren(document.createElement('br'));
+        }
+
+        if (caretNode) {
+          try {
+            const sel = window.getSelection?.();
+            if (sel) {
+              const r = document.createRange();
+              r.setStart(caretNode, caretNode.nodeValue.length);
+              r.collapse(true);
+              sel.removeAllRanges();
+              sel.addRange(r);
+              document.dispatchEvent(new Event('selectionchange'));
+            }
+          } catch {
+            // ignore selection error
+          }
+        }
+
+        targetP.dispatchEvent(
+          new InputEvent('input', {
+            bubbles: true,
+            composed: true,
+            inputType: outStr ? 'insertText' : 'deleteContentBackward',
+            data: outStr || null,
+          })
+        );
+
+        // Give ProseMirror's MutationObserver + DOMObserver.flush() time to commit into EditorState.doc
+        // while .ProseMirror-focused is active!
+        await new Promise((r) => setTimeout(r, 95));
+        const pmFocused = Boolean(editorEl.classList?.contains('ProseMirror-focused'));
+        return {
+          ok: true,
+          method: pmFocused ? 'main_focused_dom' : 'main_unfocused_dom',
+          insertStart: lastChip ? 2 : 1,
+          docTextLen: (editorEl.textContent || '').length,
+        };
       }
 
       return { ok: false, reason: 'unknown_op' };

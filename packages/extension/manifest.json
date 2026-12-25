@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "FlowBeam — Remote MCP Bridge for Google Flow",
   "short_name": "FlowBeam",
-  "version": "0.1.20",
+  "version": "0.1.21",
   "description": "Zero-trust remote MCP bridge & live credit telemetry for Google Flow. Zero cookies or auth tokens ever leave Chrome.",
   "permissions": [
     "storage",

@@ -10,7 +10,7 @@
  */
 
 (() => {
-  const CONTENT_BUILD = '0.1.20';
+  const CONTENT_BUILD = '0.1.21';
   if (globalThis.__FLOWBEAM_CONTENT_BUILD__ === CONTENT_BUILD) {
     return;
   }
@@ -784,10 +784,16 @@
 
     for (let step = 0; step < 3; step += 1) {
       if (getOpenPanes().length === 0) return;
-      if (document.activeElement && typeof document.activeElement.blur === 'function') {
-        document.activeElement.blur();
+      const activeEl = document.activeElement;
+      if (
+        activeEl &&
+        typeof activeEl.blur === 'function' &&
+        !activeEl.classList?.contains('ProseMirror') &&
+        !activeEl.closest?.('flow-base-prompt-box, flow-prompt-box, flow-rich-text-editor')
+      ) {
+        activeEl.blur();
       }
-      (document.activeElement || document.body).dispatchEvent(
+      (activeEl || document.body).dispatchEvent(
         new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true, cancelable: true })
       );
       await sleepMs(180);
@@ -1354,6 +1360,10 @@
     }
 
     input.focus();
+    if (!input.classList?.contains('ProseMirror-focused')) {
+      input.dispatchEvent(new FocusEvent('focus', { bubbles: false, composed: true }));
+      input.dispatchEvent(new FocusEvent('focusin', { bubbles: true, composed: true }));
+    }
     const targetP = input.querySelector?.('p') || input;
     let applied = false;
     try {
